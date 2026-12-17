@@ -1,4 +1,4 @@
-import { IconEditOutlineRegular, IconTrashOutlineRegular, IconPinFillRegular, IconPinOutlineRegular, IconUnarchiveOutlineRegular, IconArchiveOutlineRegular, IconBranchOutlineRegular, IconCopyOutlineRegular, IconMailReadOutlineRegular, IconMailUnreadOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import { IconEditOutlineRegular, IconSearchOutlineRegular, IconTrashOutlineRegular, IconPinFillRegular, IconPinOutlineRegular, IconUnarchiveOutlineRegular, IconArchiveOutlineRegular, IconBranchOutlineRegular, IconCopyOutlineRegular, IconFolderOpenOutlineRegular, IconMailReadOutlineRegular, IconMailUnreadOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { SessionMenu } from './session-actions/SessionMenu.tsx'
 import type {} from '@deepseek-ai/dsh-client-ui-context-menu/client'
 /**
@@ -48,7 +48,10 @@ import {
   type ArchiveSessionInjected, type DirectoryFlowSlotName, type ForkSessionInjected, menuOpenStateFactory, type PinSessionInjected,
   type SessionArchiveConfirmInjected, type SessionArchiveConfirmRequest,
   type RenameSessionInjected, type RowToast, type RowToastInjected, type RowToastState, type SessionRenameDialogInjected,
-  type WorkspaceActionRequest, type SessionIdInjected, type WorkspaceBrowserInjected, type WorkspacePickerInjected,
+  type WorkspaceActionRequest, type SessionIdInjected, type SessionMoveDialogRequest, type MoveSessionInjected,
+  type WorkspaceBrowserInjected, type WorkspacePickerInjected,
+  type DeleteSessionInjected, type SessionDeleteDialogRequest,
+  type SessionSearchScope,
 } from './contract/slots.ts'
 import { createWorkspaceShortcutControls, installWorkspaceShortcuts } from './shortcuts.ts'
 import { UiWorkspaceService } from './navigation.ts'
@@ -59,6 +62,8 @@ import { derive } from './session-actions/derived.ts'
 import { registerSessionMenus } from './session-actions/context-menus.tsx'
 import { PinSessionRowButton } from './session-actions/PinSession.tsx'
 import { SessionRenameDialog } from './session-actions/RenameSession.tsx'
+import { SessionMoveDialog } from './session-actions/MoveSession.tsx'
+import { SessionDeleteDialog } from './session-actions/DeleteSession.tsx'
 import { RowActionToast } from './session-actions/RowActionToast.tsx'
 import { registerToasts } from './toast/register.ts'
 import { WorkspacePicker, WorkspacePickerFactory } from './WorkspacePicker.tsx'
@@ -67,7 +72,9 @@ import { en, ja, es, fr, de, ru, pt, zh, type WorkspaceKey } from './locales.ts'
 export type { StartSessionOptions, UiWorkspace } from './navigation.ts'
 export type {
   DirectoryFlowOwnerProps, DirectoryFlowSlotName, DirectoryPickingHooks, DirectoryPickingInjected,
-  MenuOpenState, RowToast, SessionDragType, SessionRenameTarget, SessionRowOwnerProps, UseMenuOpenState, WorkspaceBrowserInjected,
+  DeleteSessionInjected, MenuOpenState, MoveSessionInjected, RowToast, SessionDeleteDialogProps, SessionDeleteDialogRequest,
+  SessionMoveDialogProps, SessionMoveDialogRequest,
+  SessionDragType, SessionRenameTarget, SessionRowOwnerProps, UseMenuOpenState, WorkspaceBrowserInjected,
   SessionRowScheduleOwnerProps,
   WorkspaceBrowserProps,
   WorkspacePickerInjected, WorkspacePickerInput, WorkspacePickerProps,
@@ -186,8 +193,8 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
   ctx.effect(() => ctx.locale.register(NS, { zh, en, ja, es, fr, de, ru, pt }), 'ui-workspace: dictionaries')
   const shortcutControls = createWorkspaceShortcutControls()
 
-  const searchSessions: WorkspaceBrowserInjected['searchSessions'] = async (query, signal) => {
-    const result = await sessions.search(query, signal)
+  const searchSessions: WorkspaceBrowserInjected['searchSessions'] = async (query, signal, sessionId) => {
+    const result = await sessions.search(query, signal, sessionId)
     if (!result.ok) throw new Error(result.error.message)
     return result.value
   }
@@ -220,6 +227,7 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
   // its bound hook.
   const renameRequest = derive(shortcutControls.state, state => state.renameTarget)
   const archiveRequest = createSnapshotStore<SessionArchiveConfirmRequest | null>(null)
+  const sessionDeleteRequest = createSnapshotStore<SessionDeleteDialogRequest | null>(null)
   const requestSessionRename = shortcutControls.rename
   const unarchiveSession = (sessionId: SessionId): void => {
     uiWorkspace.unarchiveSession(sessionId).catch((reason: unknown) => {
@@ -314,6 +322,7 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
     renameSession,
   })
   const toastActions = {
+    undoDelete: (sessionId: SessionId) => { void restoreDeletedSession(sessionId) },
     undoArchive: unarchiveSession,
     showArchived: () => { viewInstance.actions.setArchivedFilter('show') },
     openForkSource: (sessionId: SessionId) => {
@@ -330,6 +339,108 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
     dismissToast: () => { rowToast.set(null) },
   })
   const workspaceActionRequest = createSnapshotStore<WorkspaceActionRequest | null>(null)
+  const sessionMoveRequest = createSnapshotStore<SessionMoveDialogRequest | null>(null)
+  const requestSessionMove = (request: SessionMoveDialogRequest): void => {
+    sessionMoveRequest.set(request)
+  }
+  /** Move Sessions and raise the project notice; failures reach the caller. */
+  const performSessionMove = async (
+    sessionIds: readonly SessionId[],
+    workspaceId: WorkspaceId,
+  ): Promise<void> => {
+    const project = workspaces.list.getSnapshot().items
+      .find(workspace => workspace.workspaceId === workspaceId)?.title ?? workspaceId
+    for (const sessionId of sessionIds) await sessions.moveToWorkspace({ sessionId, workspaceId })
+    notify({ kind: 'moved', project })
+  }
+  // The drag gesture has no dialog to report into, so a refusal becomes a notice.
+  const moveSessionToWorkspace = async (sessionId: SessionId, workspaceId: WorkspaceId): Promise<void> => {
+    try {
+      await performSessionMove([sessionId], workspaceId)
+    } catch (reason) {
+      console.warn('session move rejected:', reason)
+      notify({ kind: 'moveFailed', message: reason instanceof Error ? reason.message : String(reason) })
+    }
+  }
+  const moveInjected = (): MoveSessionInjected => ({
+    hooks: { sessionMoveRequest },
+    settleSessionMove: () => { sessionMoveRequest.set(null) },
+    moveSession: performSessionMove,
+  })
+  const deleteInjected = (): DeleteSessionInjected => ({
+    hooks: { sessionDeleteRequest },
+    settleSessionDelete: () => { sessionDeleteRequest.set(null) },
+    deleteSession: async (sessionId) => {
+      await uiWorkspace.deleteSession(sessionId)
+      notify({ kind: 'sessionDeleted', sessionId })
+    },
+  })
+  /**
+   * Withdraw a deletion from its notice. The Host answers whether its undo
+   * window still held the Session; a closed window reports the failure.
+   * @param sessionId - Session whose deletion the notice offered to undo.
+   */
+  async function restoreDeletedSession(sessionId: SessionId): Promise<void> {
+    try {
+      if (!await sessions.restore(sessionId)) {
+        notify({ kind: 'deleteUndoFailed' })
+        await sessions.refresh()
+      }
+    } catch (reason: unknown) {
+      console.warn('session restore rejected:', reason)
+      notify({ kind: 'deleteUndoFailed' })
+    }
+  }
+  const requestSessionDelete = (request: SessionDeleteDialogRequest): void => {
+    sessionDeleteRequest.set(request)
+  }
+  const sessionSearchScope = createSnapshotStore<SessionSearchScope | null>(null)
+  /** Open the browser search restricted to one row's Session. */
+  const searchSession = (sessionId: SessionId, displayTitle: string): void => {
+    const title = displayTitle === '' ? sessions.list.getSnapshot().byId[sessionId]?.displayTitle ?? sessionId : displayTitle
+    sessionSearchScope.set({ sessionId, title })
+    shortcutControls.search()
+  }
+  /**
+   * Archive every checked Session and count the refusals into one notice. A
+   * Session with running work is refused by the Host rather than stopped:
+   * stopping work is each row's own confirmation, not a selection gesture.
+   * @param sessionIds - Sessions the selection bar checked.
+   */
+  async function archiveSessions(sessionIds: readonly SessionId[]): Promise<void> {
+    let archived = 0
+    for (const sessionId of sessionIds) {
+      try {
+        await uiWorkspace.archiveSession(sessionId)
+        archived += 1
+      } catch (reason: unknown) {
+        console.warn('session archive rejected:', reason)
+      }
+    }
+    if (archived > 0) notify({ kind: 'batchArchived', count: archived })
+    if (archived < sessionIds.length) {
+      notify({ kind: 'batchArchiveFailed', count: sessionIds.length - archived })
+    }
+  }
+  /**
+   * Delete every checked Session and count the refusals into one notice.
+   * @param sessionIds - Sessions the selection bar checked after confirmation.
+   */
+  async function deleteSessions(sessionIds: readonly SessionId[]): Promise<void> {
+    let deleted = 0
+    for (const sessionId of sessionIds) {
+      try {
+        await sessions.delete(sessionId)
+        deleted += 1
+      } catch (reason: unknown) {
+        console.warn('session delete rejected:', reason)
+      }
+    }
+    if (deleted > 0) notify({ kind: 'batchDeleted', count: deleted })
+    if (deleted < sessionIds.length) notify({ kind: 'batchDeleteFailed', count: sessionIds.length - deleted })
+  }
+  const sessionIsSubagent = (sessionId: SessionId): boolean =>
+    sessions.list.getSnapshot().byId[sessionId]?.origin === 'subagent'
   const requestWorkspaceAction = (workspaceId: WorkspaceId, displayTitle: string, action: 'rename' | 'delete'): void => {
     const workspace = workspaces.list.getSnapshot().items.find(row => row.workspaceId === workspaceId)
     if (workspace === undefined || !ctx.remoteAccess.source('workspace', workspaceId, `workspace/${action}`).getSnapshot()) return
@@ -342,6 +453,8 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
       'workspace.archive': IconArchiveOutlineRegular, 'workspace.unarchive': IconUnarchiveOutlineRegular,
       'workspace.fork': IconBranchOutlineRegular, 'workspace.copy': IconCopyOutlineRegular,
       'workspace.markRead': IconMailReadOutlineRegular, 'workspace.markUnread': IconMailUnreadOutlineRegular,
+      'workspace.move': IconFolderOpenOutlineRegular,
+      'workspace.search': IconSearchOutlineRegular,
     })) yield ctx.slots.register({ name: 'contextMenu.icon', key }, Icon)
   })
   ctx.effect(() => ctx.contextMenus.register({
@@ -395,20 +508,30 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
     searchSessions,
     searchResultLimit: sessions.searchResultLimit,
     requestSessionRename,
+    requestSessionMove,
     notifyArchivedNotOpenable: () => { notify({ kind: 'archivedNotOpenable' }) },
     renameWorkspace: async (workspaceId, title) => { await workspaces.rename(workspaceId, title) },
     deleteWorkspace: async (workspaceId) => { await workspaces.delete(workspaceId) },
     insertWorkspaceBefore: async (workspaceId, beforeWorkspaceId) => {
       await workspaces.insertBefore(workspaceId, beforeWorkspaceId)
     },
+    moveSessionToWorkspace,
+    archiveSessions,
+    deleteSessions,
     unarchiveSession: async (sessionId) => { await uiWorkspace.unarchiveSession(sessionId) },
     createWorkspace: input => workspaces.create(input),
     requestSearch: shortcutControls.search,
     requestAddWorkspace: shortcutControls.add,
     closeAddWorkspace: shortcutControls.closeAdd,
     setDirectoryBusy: shortcutControls.directoryBusy,
-    hooks: { workspaceActionRequest, contextMenuOpener: ctx.contextMenus.opener, directoryFlow: browserFlowSource, hostInfo,
-      workspaceShortcuts: shortcutControls.state, shortcuts: ctx.shortcuts.catalog },
+    hooks: {
+      workspaceActionRequest, sessionMoveRequest,
+      searchScope: sessionSearchScope,
+      contextMenuOpener: ctx.contextMenus.opener,
+      directoryFlow: browserFlowSource, hostInfo,
+      workspaceShortcuts: shortcutControls.state, shortcuts: ctx.shortcuts.catalog,
+    },
+    clearSearchScope: () => { sessionSearchScope.set(null) },
   })
   const pickerInjected = (directoryFlow: HostObservable<boolean>) => (): WorkspacePickerInjected => ({
     createWorkspace: input => workspaces.create(input),
@@ -441,6 +564,10 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
   registerSessionMenus(ctx, {
     ...pinInjected(), ...archiveInjected(), ...renameInjected(), ...forkInjected(), ...sessionIdInjected(),
     markSession,
+    requestSessionMove,
+    requestSessionDelete,
+    searchSession,
+    isSubagent: sessionIsSubagent,
   })
   ctx.slots.inject('sidebar.workspaces.session.row.action', function* () {
     yield ctx.slots.register({ name: 'sidebar.workspaces.session.row.action', id: 'archive', order: 100, locale: NS, inject: archiveInjected }, ArchiveSessionRowButton)
@@ -455,6 +582,12 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
     yield ctx.slots.register({
       name: 'shell.overlay', id: 'workspace.session-archive', locale: NS, inject: archiveConfirmInjected,
     }, SessionArchiveConfirmDialog)
+    yield ctx.slots.register({
+      name: 'shell.overlay', id: 'workspace.session-move', locale: NS, inject: moveInjected,
+    }, SessionMoveDialog)
+    yield ctx.slots.register({
+      name: 'shell.overlay', id: 'workspace.session-delete', locale: NS, inject: deleteInjected,
+    }, SessionDeleteDialog)
     yield ctx.slots.register({
       name: 'shell.overlay', id: 'workspace.row-toast', inject: rowToastInjected,
       children: { 'workspace.toast': { kind: 'keyed', scope: 'root' } },

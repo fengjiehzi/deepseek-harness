@@ -19,6 +19,9 @@ import type { ProjectionSnapshot } from '@deepseek-ai/dsh-session-projection'
 import type {} from '@deepseek-ai/dsh-session-title'
 import type {} from '@deepseek-ai/dsh-subagent'
 import type {} from '@deepseek-ai/dsh-system-prompt'
+// Type-only: the optional `workspaceRegistry` Context merge; read through
+// `ctx.get`, so a composition without Workspaces keeps the header fallback.
+import type {} from '@deepseek-ai/dsh-workspace'
 import type { SessionRecord, SessionSurfaceSnapshot } from '@deepseek-ai/dsh-session-query'
 import { prepareReferenceOmission, REFERENCE_WARNING } from './spill.ts'
 import {
@@ -216,7 +219,10 @@ export class SessionReferenceResolver extends TypertRemoteService {
     if (!Number.isSafeInteger(limit) || limit <= 0) {
       throw new SessionReferenceError('candidate limit must be a positive safe integer', 'SESSION_REFERENCE_INVALID_REFERENCE')
     }
-    const targetCwd = agent.session.header.cwd
+    const targetCwd = this.projectDirectory(agent.session.id) ?? agent.session.header.cwd
+    /** One listed Session's project: its owning Workspace, else its recorded directory. */
+    const projectPath = (record: SessionRecord): string | undefined =>
+      this.projectDirectory(record.header.id) ?? record.header.cwd
     assertNotCancelled(signal)
     const records = (await settleWithCancellation(this.ctx.sessionQuery.listSessions(signal), signal))
       .filter(record => record.header.id !== agent.id)
@@ -227,17 +233,31 @@ export class SessionReferenceResolver extends TypertRemoteService {
     const index = this.candidateIndex?.update(labelled, candidateKeys) ?? new TextSearchIndex(labelled, candidateKeys)
     this.candidateIndex = index
     return index.search(query).map((match, rank) => ({ ...match, rank }))
-      .sort((a, b) => candidateRank(a.record.header.cwd, targetCwd) - candidateRank(b.record.header.cwd, targetCwd)
+      .sort((a, b) => candidateRank(projectPath(a.record), targetCwd) - candidateRank(projectPath(b.record), targetCwd)
         || a.rank - b.rank)
       .slice(0, limit)
-      .map(({ record, label, displayTitle }) => ({
-        sessionId: record.header.id,
-        label,
-        displayTitle,
-        ...record.header.cwd === undefined ? {} : { cwd: record.header.cwd },
-        sameWorkspace: record.header.cwd !== undefined && record.header.cwd === targetCwd,
-        createdAt: record.header.createdAt,
-      }))
+      .map(({ record, label, displayTitle }) => {
+        const cwd = projectPath(record)
+        return {
+          sessionId: record.header.id,
+          label,
+          displayTitle,
+          ...cwd === undefined ? {} : { cwd },
+          sameWorkspace: cwd !== undefined && cwd === targetCwd,
+          createdAt: record.header.createdAt,
+        }
+      })
+  }
+
+  /**
+   * The Session's project directory: the Workspace that owns it, else the
+   * directory recorded at creation. An explicit move therefore ranks a Session
+   * with its new project while its stored header keeps the original one.
+   * @param sessionId - Session to locate.
+   * @returns the owning Workspace's path, when one is known and composed.
+   */
+  private projectDirectory(sessionId: SessionId): string | undefined {
+    return this.ctx.get('workspaceRegistry')?.projectOf(sessionId)
   }
 
   /**

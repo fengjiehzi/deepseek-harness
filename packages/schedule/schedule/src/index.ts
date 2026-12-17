@@ -165,6 +165,13 @@ function activeSessionTasks(domain: Domain<typeof scheduleDomain>, sessionId: Se
     .filter(task => task.status === 'active' && task.target.kind !== 'new' && task.target.sessionId === sessionId)
 }
 
+/** Every stored task that delivers to one existing Session, whatever its status. */
+function sessionTargetTasks(domain: Domain<typeof scheduleDomain>, sessionId: SessionId): ScheduleTask[] {
+  return [...domain.table('tasks').entries()]
+    .map(([, task]) => task)
+    .filter(task => task.target.kind !== 'new' && task.target.sessionId === sessionId)
+}
+
 /**
  * Copy the present creation values of a requested destination.
  * @param spec - Requested creation values; omission uses the Host defaults.
@@ -359,7 +366,14 @@ export class ScheduleService extends TypertRemoteService {
       const stop = ctx.on('workspace/session-stop', async ({ sessionId }) => {
         await this.stopSessionTasks(sessionId)
       })
+      // A deleted Session cannot receive a delivery again, so every row that
+      // targets it goes with the log, including suspended and ended rows that
+      // the activity guard never counted.
+      const deleted = ctx.on('workspace/session-deleted', async (sessionId) => {
+        await this.dropSessionTasks(sessionId)
+      })
       return () => {
+        deleted()
         stop()
         activity()
       }
@@ -804,6 +818,23 @@ export class ScheduleService extends TypertRemoteService {
       if (active.length === 0) return
       await this.removeRows(active.map(task => task.record.id), 'schedule stop failed', true)
       for (const task of active) this.queueNotification(task, sessionId, 'deleted')
+    })
+  }
+
+  /**
+   * Remove every stored task that delivers to a Session whose log is being
+   * deleted. Enumerating and deleting in one queue slot keeps this ordered
+   * behind a create still in flight, so no row can be committed for a Session
+   * that no longer exists.
+   * @param sessionId - Deleted Session whose tasks must go.
+   */
+  private async dropSessionTasks(sessionId: SessionId): Promise<void> {
+    await this.serialize(async () => {
+      const domain = await this.getDomain()
+      const targeting = sessionTargetTasks(domain, sessionId)
+      if (targeting.length === 0) return
+      await this.removeRows(targeting.map(task => task.record.id), 'schedule delete cleanup failed', true)
+      for (const task of targeting) this.queueNotification(task, sessionId, 'deleted')
     })
   }
 

@@ -464,6 +464,14 @@
   position: relative;
 }
 
+/* A Session dragged in from another project hovers this whole section. */
+.groupDropInto {
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-secondary);
+  outline: 1px solid var(--dsw-alias-state-business-primary);
+  outline-offset: 2px;
+}
+
 .groupSection + .groupSection {
   margin-top: 4px;
 }
@@ -621,6 +629,49 @@
   overflow-wrap: anywhere;
 }
 
+/* The move-to-project dialog's target list. */
+.moveTargets {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.moveTarget label {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--dsw-radius-sm);
+  cursor: pointer;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--dsw-alias-label-primary);
+}
+
+@media (hover: hover) {
+  .moveTarget label:hover {
+    background: var(--dsw-alias-bg-secondary);
+  }
+}
+
+.moveTargetTitle {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.moveTargetPath {
+  margin-left: auto;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-tertiary);
+  overflow-wrap: anywhere;
+  text-align: end;
+}
+
 @media (pointer: coarse) {
   .searchInput,
   .renameInput {
@@ -646,4 +697,88 @@
   .headerActions {
     transition: none;
   }
+}
+
+/* Selection mode: a bar under the list, inside the sidebar's own paint area. */
+.selectionBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  margin: 0 4px 4px;
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-specific-sidebar-fill);
+  color: var(--dsw-alias-label-primary);
+  font-size: 12px;
+}
+
+.selectionCount {
+  white-space: nowrap;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.selectionActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.selectionAction {
+  border: none;
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  padding: 2px 6px;
+  border-radius: var(--dsw-radius-sm);
+  cursor: pointer;
+}
+
+.selectionAction:disabled {
+  color: var(--dsw-alias-label-tertiary);
+  cursor: default;
+}
+
+@media (hover: hover) {
+  .selectionAction:not(:disabled):hover {
+    background-color: var(--dsw-alias-interactive-bg-hover);
+  }
+}
+
+.selectionDanger:not(:disabled) {
+  color: var(--dsw-alias-state-error-primary);
+}
+
+.iconButtonActive {
+  color: var(--dsw-alias-state-business-primary);
+}
+
+/* Search confined to one Session: the chip names it and ends the confinement. */
+.searchScope {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 8px 4px;
+  padding: 4px 8px;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-secondary);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+}
+
+.searchScopeLabel {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.searchScopeClear {
+  margin-left: auto;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--dsw-alias-label-tertiary);
+  display: inline-flex;
+  align-items: center;
+  cursor: pointer;
 }

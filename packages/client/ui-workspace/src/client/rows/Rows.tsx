@@ -98,6 +98,16 @@ function WorkspaceHoverContent({ label, cwd, createdAt, t }: {
   )
 }
 
+/** Selection-mode state of one row: the checked flag and its toggle. */
+export interface SessionRowSelection {
+  /** Whether this row's checkbox is checked. */
+  readonly checked: boolean
+  /** Toggle this row's membership in the selection. */
+  readonly onToggle: () => void
+  /** Localized accessible name for this row's checkbox. */
+  readonly label: string
+}
+
 /**
  * Row drag wiring supplied by the tree owner. `drop` reports the half of the
  * row where the pointer released so the owner can resolve an insert anchor.
@@ -513,12 +523,13 @@ export function SearchResultItem({
  * @param props.home - host account home for POSIX hover-path abbreviation.
  * @param props.useSessionAccess - the browser root's Session access Hook; the title double-click
  * renames only while it allows `session/rename`.
+ * @param props.selection - selection-mode state; presence replaces open with toggle and shows the checkbox.
  * @param props.t - the browser root's locale seat.
  * @returns the session row.
  */
 export function SessionNodeItem({
   node, currentId, now, onOpen, onRenameRequest, renderSlot, renderFactorySlot, useContextMenuOpener,
-  useContextMenu, onReveal, drag, home, useSessionAccess, t,
+  useContextMenu, onReveal, drag, home, useSessionAccess, selection, t,
 }: {
   useContextMenu: WorkspaceBrowserProps['useContextMenu']
   renderFactorySlot: WorkspaceBrowserProps['renderFactorySlot']
@@ -535,6 +546,8 @@ export function SessionNodeItem({
   drag?: RowDragProps | undefined
   /** Host account home; POSIX home-rooted hover paths display as `~`. */
   home?: string | undefined
+  /** Selection mode over the list; absent while rows open on click. */
+  selection?: SessionRowSelection | undefined
   t: RowTranslate
 } & Pick<WorkspaceBrowserProps, 'useSessionAccess'> & PropsRenderSlots<
   | 'sidebar.workspaces.session.row.action'
@@ -600,17 +613,18 @@ export function SessionNodeItem({
       aria-description={row.archived ? t('toast.archivedNotOpenable') : undefined}
       tabIndex={0}
 
-      onClick={() => { onOpen(node.id) }}
+      onClick={() => { if (selection === undefined) onOpen(node.id); else selection.onToggle() }}
       {...getTriggerProps(row.blank ? undefined : { kind: 'session', value: { sessionId: node.id, displayTitle: row.title } }, { onKeyDown: (event) => {
         if (event.target !== event.currentTarget || (event.key !== 'Enter' && event.key !== ' ')) return
         if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
         event.preventDefault()
-        onOpen(node.id)
+        if (selection === undefined) onOpen(node.id)
+        else selection.onToggle()
       } }, menuOpener)}
       onPointerEnter={marquee.onPointerEnter}
       onPointerLeave={marquee.onPointerLeave}
-      draggable={draggable}
-      onDragStart={!draggable
+      draggable={draggable && selection === undefined}
+      onDragStart={!draggable || selection !== undefined
         ? undefined
         : (e) => {
           e.dataTransfer.effectAllowed = reorderDraggable ? 'copyMove' : 'copy'
@@ -644,15 +658,26 @@ export function SessionNodeItem({
           blank — the grayed row carries the archived look — and their live
           status stays on the hover card only. */}
       <span className={css.slot}>
-        {!row.archived && !row.blank && (showStatus
-          ? <SessionStatusDots statuses={statuses} />
-          : renderSlot('sidebar.session.row.leading', { sessionId: node.id }))}
+        {selection !== undefined
+          ? (
+            <input
+              type="checkbox"
+              className={css.selectBox}
+              checked={selection.checked}
+              aria-label={selection.label}
+              onClick={(e) => { e.stopPropagation() }}
+              onChange={() => { selection.onToggle() }}
+            />
+          )
+          : !row.archived && !row.blank && (showStatus
+            ? <SessionStatusDots statuses={statuses} />
+            : renderSlot('sidebar.session.row.leading', { sessionId: node.id }))}
       </span>
       <MarqueeText
         ref={titleRef}
         className={css.title}
         onMouseDown={armRename}
-        onDoubleClick={row.blank || !renamable ? undefined : requestRename}
+        onDoubleClick={row.blank || !renamable || selection !== undefined ? undefined : requestRename}
       >
         {title}
       </MarqueeText>

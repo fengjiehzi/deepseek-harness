@@ -471,6 +471,16 @@ export class JsonlBackendTracker {
   }
 
   /**
+   * Whether this process holds a write claim for the session, including a
+   * materialized handle whose pending entry is gone.
+   * @param id - the session to test.
+   * @returns true while a writer claims the id.
+   */
+  hasWriter(id: SessionId): boolean {
+    return this.writers.has(id)
+  }
+
+  /**
    * Iterate the pending sessions for listing.
    * @returns the pending entries, keyed by session id.
    */

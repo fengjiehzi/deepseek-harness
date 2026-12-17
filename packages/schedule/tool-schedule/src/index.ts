@@ -15,6 +15,9 @@ import type {} from '@deepseek-ai/dsh-agent-preset-registry'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { delegationDepthOf } from '@deepseek-ai/dsh-subagent'
 import type {} from '@deepseek-ai/dsh-system-prompt'
+// Type-only: the optional `workspaceRegistry` Context merge; read through
+// `ctx.get`, so a composition without Workspaces keeps the header fallback.
+import type {} from '@deepseek-ai/dsh-workspace'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { GenericCallView, ToolRunContext } from '@deepseek-ai/dsh-tools'
 import {
@@ -335,7 +338,9 @@ async function runForCaller<T, const C extends ScheduleToolError['code']>(
  */
 function targetFor(agent: Agent, target: typeof TARGET_CHOICES[number]): ScheduleTargetRequest {
   if (target === 'this_session') return { kind: 'session', sessionId: agent.session.id }
-  const cwd = agent.session.header.cwd
+  // The caller's project: the Workspace that owns the Session, else its
+  // recorded directory. A moved Session therefore schedules into its new project.
+  const cwd = agent.ctx.get('workspaceRegistry')?.projectOf(agent.session.id) ?? agent.session.header.cwd
   const agentPreset = agent.ctx.get('agentPresets')?.composedPreset(agent.ctx)
   return {
     kind: target,

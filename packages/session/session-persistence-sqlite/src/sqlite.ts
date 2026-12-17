@@ -105,6 +105,10 @@ interface PendingAppend {
 const metadata = z.object({ header: z.string(), event_count: z.number().int().nonnegative(), base_seq: z.number().int().nonnegative(),
   head_segment_id: z.number().int(), head_segment_uuid: z.string().transform(segmentId), inherited_count: z.number().int().nonnegative() })
 const sessionIdentityRow = z.object({ session_id: z.string().transform(sessionIdentity) })
+/** Delete path: a Session's head Segment id and a Segment's parent link. */
+const sessionHeadRow = z.object({ head_segment_id: z.number().int() })
+const parentIdRow = z.object({ parent_id: z.number().int().nullable() })
+const countRow = z.object({ count: z.number().int().nonnegative() })
 const segmentFields = { segment_id: z.number().int(), segment_uuid: z.string().transform(segmentId),
   event_count: z.number().int().nonnegative() }
 const segmentRow = z.union([
@@ -1454,6 +1458,72 @@ export class SqliteStore {
     }))
     const failures = results.filter(result => result.status === 'rejected').map((result): unknown => result.reason)
     if (failures.length > 0) throw new AggregateError(failures, 'SQLite flush failed')
+  }
+
+  /**
+   * Permanently remove one Session and every Segment no other Session can reach.
+   *
+   * Segments are copy-on-write: a fork inherits its parent's Segments, so a
+   * Segment that is another Segment's parent or another Session's head stays.
+   * Walking from the deleted Session's head toward its roots and stopping at a
+   * shared Segment releases exactly the exclusive history. Schema v4 permits the
+   * deletes; earlier schemas are upgraded before this store opens.
+   * @param id - Session identity.
+   * @param signal - optional cancellation checked before the transaction.
+   * @throws SessionAlreadyOwnedError when a live handle still reads or writes the Session.
+   */
+  async delete(id: SessionId, signal?: AbortSignal): Promise<void> {
+    this.check()
+    signal?.throwIfAborted()
+    const handles = [...this.handles].filter(handle => handle.header.id === id)
+    const closing = handles.filter(handle => handle.closeCompletion !== undefined)
+    if (closing.length !== handles.length) throw new SessionAlreadyOwnedError(id)
+    // A Session disposal starts the handle close without awaiting it; join it before removing rows.
+    await Promise.all(closing.map(async handle => await handle.closeCompletion))
+    // Drain admitted appends first: a batch written after the delete would recreate the Session.
+    await this.flush()
+    this.check()
+    signal?.throwIfAborted()
+    const db = await this.database()
+    this.transaction(db, () => {
+      this.removeSession(db, id)
+      this.pendingCreates.delete(id)
+      this.chains.delete(id)
+    })
+  }
+
+  /** Delete one Session row and its exclusively owned Segment chain inside the caller's transaction. */
+  private removeSession(db: DatabaseSync, id: SessionId): void {
+    const head = sessionHeadRow.safeParse(this.statement(db, 'delete/session-head').get(id))
+    if (!head.success) {
+      // No stored head: the row is absent or damaged. Remove the Session row if present.
+      this.statement(db, 'delete/session').run(id)
+      return
+    }
+    const children = this.statement(db, 'delete/children')
+    const otherHeads = this.statement(db, 'delete/other-heads')
+    const parent = this.statement(db, 'delete/segment-parent')
+    const events = this.statement(db, 'delete/events')
+    const cold = this.statement(db, 'delete/cold')
+    const paths = this.statement(db, 'delete/paths')
+    const segment = this.statement(db, 'delete/segment')
+    // Remove the Session first: its row references the head Segment.
+    this.statement(db, 'delete/session').run(id)
+    let current: number | null = head.data.head_segment_id
+    while (current !== null) {
+      const shared = countRow.parse(children.get(current)).count > 0
+        || countRow.parse(otherHeads.get(current, id)).count > 0
+      if (shared) break
+      const link = parentIdRow.safeParse(parent.get(current))
+      if (!link.success) {
+        throw this.corruption(`session "${id}": stored SQLite Segment "${current}" has no parent link`, link.error)
+      }
+      events.run(current)
+      cold.run(current)
+      paths.run(current)
+      segment.run(current)
+      current = link.data.parent_id
+    }
   }
 
   /** Drain admitted handles before closing the database connection. */

@@ -126,12 +126,22 @@ export class TurnRecorder {
   /** Records by the sequence of the event that announced them. */
   private readonly records = new Map<number, TurnRecord>()
   private readonly lifetime = new AbortController()
+  /** The project this recorder was created for; a working-directory worktree switch does not change it. */
+  private readonly projectRoot: string
 
   constructor(
     private readonly session: Session,
     private cwd: string,
     private readonly env: RecorderEnvironment,
-  ) {}
+    projectRoot: string = cwd,
+  ) {
+    this.projectRoot = projectRoot
+  }
+
+  /** The project directory this recorder belongs to; a Session moved to another project starts a new recorder. */
+  get root(): string {
+    return this.projectRoot
+  }
 
   /**
    * Record that the Session works in another directory from now on. Turns that

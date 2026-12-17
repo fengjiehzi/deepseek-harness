@@ -19,9 +19,12 @@ import { MemoryMediaPool, MemoryStorageBackend } from '../../../storage/storage-
 import WorkspaceRegistry, {
   type WorkspaceId,
   type workspaceDomainState,
+  WorkspaceActiveSessionError,
   WorkspaceActiveSessionsError,
+  WorkspaceMissingTargetDirectoryError,
   WorkspaceMoveInvalidError,
   WorkspaceOrderInvalidError,
+  WorkspaceUnknownSessionError,
 } from '../src/index.ts'
 import type { Config, WorkspaceDomainState, WorkspaceRecord } from '../src/index.ts'
 import { defaultWorkspaceTitle, fullyQualifiedWorkspacePath } from '../src/paths.ts'
@@ -898,7 +901,7 @@ describe('header-validated membership projection', () => {
     expect([...resolutions].sort()).toEqual([...dirs, missing].sort())
   })
 
-  it.each(['EACCES', 'ELOOP', 'ENOTDIR'])('does not preserve candidates after a %s path failure', async (code) => {
+  it.each(['EACCES', 'ELOOP', 'ENOTDIR'])('keeps ownership when the recorded cwd fails with %s', async (code) => {
     const dir = await makeDir(`path-error-${code}`)
     const id = brandString<WorkspaceId>(`path-error-${code}`)
     const pool = storedPool([[id, record(dir, ['invalid'])]], { initialized: true, workspaceIds: [id] })
@@ -907,12 +910,13 @@ describe('header-validated membership projection', () => {
     const result = await harness({ pool, sessions: [header('invalid', dir)] })
     onTestFinished(() => result.ctx.fiber.dispose())
     const workspace = result.registry.get(id)!
-    expect(workspace.sessionIds).toEqual([])
-    await workspace.setTitle('Pruned')
-    expect(storedRecord(pool, id).sessionIds).toEqual([])
+    // Ownership is the record; only a session with no known header is dropped.
+    expect(workspace.sessionIds).toEqual(['invalid'])
+    await workspace.setTitle('Kept')
+    expect(storedRecord(pool, id).sessionIds).toEqual(['invalid'])
   })
 
-  it('clears the missing-path exemption when a later header index resolves elsewhere or becomes invalid', async () => {
+  it('keeps ownership when a re-indexed header resolves elsewhere or carries no cwd', async () => {
     const dir = await makeDir('reindexed-missing')
     const elsewhere = await makeDir('reindexed-elsewhere')
     const id = brandString<WorkspaceId>('reindexed-workspace')
@@ -924,18 +928,15 @@ describe('header-validated membership projection', () => {
     expect(workspace.sessionIds).toEqual(['kept'])
     result.setSessions([header('kept', elsewhere), header('trigger-one', elsewhere)])
     await result.registry.pinSession(brandString<SessionId>('trigger-one'))
-    expect(workspace.sessionIds).toEqual([])
-    result.setSessions([header('kept', dir), header('trigger-two', elsewhere)])
+    expect(workspace.sessionIds).toEqual(['kept'])
+    result.setSessions([header('kept'), header('trigger-two', elsewhere)])
     await result.registry.pinSession(brandString<SessionId>('trigger-two'))
     expect(workspace.sessionIds).toEqual(['kept'])
-    result.setSessions([header('kept'), header('trigger-three', elsewhere)])
-    await result.registry.pinSession(brandString<SessionId>('trigger-three'))
-    expect(workspace.sessionIds).toEqual([])
-    await workspace.setTitle('Pruned')
-    expect(storedRecord(pool, id).sessionIds).toEqual([])
+    await workspace.setTitle('Still owned')
+    expect(storedRecord(pool, id).sessionIds).toEqual(['kept'])
   })
 
-  it('filters absent headers and invalid cwd facts while retaining only missing-directory candidates', async () => {
+  it('drops only accounts whose header is unknown', async () => {
     const dir = await makeDir('candidate-validation')
     const elsewhere = await makeDir('candidate-elsewhere')
     const missing = join(base, 'candidate-missing')
@@ -955,10 +956,11 @@ describe('header-validated membership projection', () => {
     })
     onTestFinished(() => result.ctx.fiber.dispose())
     const workspace = result.registry.get(id)!
-    expect(workspace.sessionIds).toEqual(['missing-dir'])
-    expect(workspace.getSessionHeaders()).toEqual([header('missing-dir', missing)])
+    expect(workspace.sessionIds).toEqual(['missing-dir', 'no-cwd', 'relative', 'file', 'elsewhere'])
+    expect(workspace.getSessionHeaders().map(session => session.id))
+      .toEqual(['missing-dir', 'no-cwd', 'relative', 'file', 'elsewhere'])
     await workspace.setTitle('Validated')
-    expect(storedRecord(pool, id).sessionIds).toEqual(['missing-dir'])
+    expect(storedRecord(pool, id).sessionIds).toEqual(['missing-dir', 'no-cwd', 'relative', 'file', 'elsewhere'])
   })
 
   it('can detach and reattach a missing-directory candidate after the directory is restored', async () => {
@@ -977,7 +979,7 @@ describe('header-validated membership projection', () => {
     expect(await workspace.status()).toBe('ok')
   })
 
-  it('requires both candidate id and matching canonical cwd without re-reading on list()', async () => {
+  it('projects known accounts without re-reading on list()', async () => {
     const owned = await makeDir('owned')
     const elsewhere = await makeDir('projection-elsewhere')
     const id = brandString<WorkspaceId>('00000000-0000-4000-8000-000000000001')
@@ -994,13 +996,13 @@ describe('header-validated membership projection', () => {
       ],
     })
     const workspace = result.registry.list()[0]!
-    expect(workspace.sessionIds).toEqual(['good'])
-    expect(result.registry.list()[0]!.sessionIds).toEqual(['good'])
+    expect(workspace.sessionIds).toEqual(['good', 'mismatch'])
+    expect(result.registry.list()[0]!.sessionIds).toEqual(['good', 'mismatch'])
     expect(result.list).toHaveBeenCalledTimes(1)
     expect(storedRecord(pool, id).sessionIds).toEqual(['good', 'mismatch', 'missing'])
 
     await workspace.setTitle('pruned')
-    expect(storedRecord(pool, id).sessionIds).toEqual(['good'])
+    expect(storedRecord(pool, id).sessionIds).toEqual(['good', 'mismatch'])
     expect(workspace.sessionIds).not.toContain('cwd-only')
   })
 
@@ -1521,6 +1523,39 @@ describe('registry-global session unpin', () => {
   })
 })
 
+describe('registry-global session forget', () => {
+  it('drops account, archive, and pin references idempotently', async () => {
+    const dir = await makeDir('forget-home')
+    const result = await harness({
+      sessions: [header('kept', dir, 100), header('archived', dir, 200), header('pinned', dir, 300)],
+    })
+    const deleted: SessionId[] = []
+    result.ctx.on('workspace/session-deleted', (sessionId) => { deleted.push(sessionId) })
+    const workspace = result.registry.list()[0]!
+    await result.registry.pinSession(brandString<SessionId>('pinned'))
+    await result.registry.archiveSession(brandString<SessionId>('archived'))
+    expect(result.registry.pinnedSessionIds).toEqual(['pinned'])
+    expect(result.registry.archivedSessionIds).toEqual(['archived'])
+
+    await result.registry.forgetSession(brandString<SessionId>('archived'))
+    await result.registry.forgetSession(brandString<SessionId>('pinned'))
+    expect(workspace.sessionIds).toEqual(['kept'])
+    expect(result.registry.archivedSessionIds).toEqual([])
+    expect(result.registry.pinnedSessionIds).toEqual([])
+    expect(storedState(result.pool).archivedSessionIds).toEqual([])
+    expect(storedState(result.pool).pinnedSessionIds).toEqual([])
+
+    // Idempotent, and an unaccounted id resolves without consulting storage.
+    const listingsBefore = result.list.mock.calls.length
+    await expect(result.registry.forgetSession(brandString<SessionId>('pinned'))).resolves.toBeUndefined()
+    await expect(result.registry.forgetSession(brandString<SessionId>('never-seen'))).resolves.toBeUndefined()
+    expect(result.list.mock.calls.length).toBe(listingsBefore)
+    // Every accepted call announces the identity, including a repeat that
+    // dropped nothing, so consumers never keep state for a vanished Session.
+    expect(deleted).toEqual(['archived', 'pinned', 'pinned', 'never-seen'])
+  })
+})
+
 describe('first-use Workspace preparation', () => {
   const contexts: Context[] = []
 
@@ -1674,6 +1709,144 @@ describe('first-use Workspace preparation', () => {
     expect(storedState(pool).defaultWorkspaceId).toBeUndefined()
     await expect(realpath(join(h.directoryRoot, 'nested', 'Workspace'))).resolves.toBe(join(h.directoryRoot, 'nested', 'Workspace'))
     expect(await h.registry.initializeDefault(h.resolveDirectory)).toBeDefined()
+  })
+})
+
+describe('explicit session moves', () => {
+  const sourceId = brandString<WorkspaceId>('move-source')
+  const targetId = brandString<WorkspaceId>('move-target')
+
+  /** Two registered projects; `moved` and `other` run in the source, `resident` in the target. */
+  async function moveHarness(options: { pool?: MemoryMediaPool; backend?: StorageBackend } = {}) {
+    const source = await makeDir('move-source-dir')
+    const target = await makeDir('move-target-dir')
+    const pool = options.pool ?? new MemoryMediaPool()
+    pool.versions.set('workspace', DOMAIN_VERSION)
+    pool.media.set('workspace', {
+      tables: new Map([['workspaces', new Map<string, unknown>([
+        [sourceId, record(source, ['moved', 'other'])],
+        [targetId, record(target, ['resident'])],
+      ])]]),
+      global: { initialized: true, workspaceIds: [sourceId, targetId] },
+    })
+    const result = await harness({
+      pool,
+      sessions: [header('moved', source), header('other', source), header('resident', target)],
+      ...options.backend === undefined ? {} : { backend: options.backend },
+    })
+    onTestFinished(() => result.ctx.fiber.dispose())
+    return { ...result, source, target }
+  }
+
+  it('moves one account entry, keeps the session, and resolves the new project', async () => {
+    const h = await moveHarness()
+    const outcome = await h.registry.moveSession(brandString<SessionId>('moved'), targetId)
+    expect(outcome).toEqual({ targetWorkspaceId: targetId, sourceWorkspaceId: sourceId, moved: true })
+    expect(h.registry.get(sourceId)!.sessionIds).toEqual(['other'])
+    expect(h.registry.get(targetId)!.sessionIds).toEqual(['moved', 'resident'])
+    expect(storedRecord(h.pool, sourceId).sessionIds).toEqual(['other'])
+    expect(storedRecord(h.pool, targetId).sessionIds).toEqual(['moved', 'resident'])
+    expect(h.registry.projectOf(brandString<SessionId>('moved'))).toBe(h.target)
+    expect(h.registry.projectOf(brandString<SessionId>('other'))).toBe(h.source)
+    expect(h.registry.projectOf(brandString<SessionId>('nobody'))).toBeUndefined()
+  })
+
+  it('is an idempotent no-op for a session the target already owns', async () => {
+    const h = await moveHarness()
+    expect((await h.registry.moveSession(brandString<SessionId>('moved'), targetId)).moved).toBe(true)
+    const again = await h.registry.moveSession(brandString<SessionId>('moved'), targetId)
+    expect(again).toEqual({ targetWorkspaceId: targetId, moved: false })
+    expect(storedRecord(h.pool, targetId).sessionIds).toEqual(['moved', 'resident'])
+  })
+
+  it('adopts an ungrouped session and reports no source account', async () => {
+    const target = await makeDir('adopt-target-dir')
+    const pool = new MemoryMediaPool()
+    pool.versions.set('workspace', DOMAIN_VERSION)
+    pool.media.set('workspace', {
+      tables: new Map([['workspaces', new Map<string, unknown>([[targetId, record(target, [])]])]]),
+      global: { initialized: true, workspaceIds: [targetId] },
+    })
+    const h = await harness({ pool, sessions: [header('free', target), header('other', target)] })
+    onTestFinished(() => h.ctx.fiber.dispose())
+    const outcome = await h.registry.moveSession(brandString<SessionId>('free'), targetId)
+    expect(outcome).toEqual({ targetWorkspaceId: targetId, moved: true })
+    expect(storedRecord(pool, targetId).sessionIds).toEqual(['free'])
+  })
+
+  it('keeps a moved account and its project across restart', async () => {
+    const h = await moveHarness()
+    await h.registry.moveSession(brandString<SessionId>('moved'), targetId)
+    await h.ctx.fiber.dispose()
+    const restarted = await harness({
+      pool: h.pool,
+      sessions: [header('moved', h.source), header('other', h.source), header('resident', h.target)],
+    })
+    onTestFinished(() => restarted.ctx.fiber.dispose())
+    // The recorded cwd still names the source project; the account decides.
+    expect(restarted.registry.get(targetId)!.sessionIds).toEqual(['moved', 'resident'])
+    expect(restarted.registry.get(sourceId)!.sessionIds).toEqual(['other'])
+    expect(restarted.registry.projectOf(brandString<SessionId>('moved'))).toBe(h.target)
+  })
+
+  it('refuses an unknown session and an unknown target workspace', async () => {
+    const h = await moveHarness()
+    await expect(h.registry.moveSession(brandString<SessionId>('nobody'), targetId))
+      .rejects.toBeInstanceOf(WorkspaceUnknownSessionError)
+    await expect(h.registry.moveSession(brandString<SessionId>('moved'), brandString<WorkspaceId>('nowhere')))
+      .rejects.toThrow(/unknown workspace/)
+    expect(storedRecord(h.pool, sourceId).sessionIds).toEqual(['moved', 'other'])
+  })
+
+  it('refuses a target whose directory is unavailable', async () => {
+    const h = await moveHarness()
+    await rm(h.target, { recursive: true })
+    await expect(h.registry.moveSession(brandString<SessionId>('moved'), targetId))
+      .rejects.toBeInstanceOf(WorkspaceMissingTargetDirectoryError)
+    expect(storedRecord(h.pool, sourceId).sessionIds).toEqual(['moved', 'other'])
+    expect(storedRecord(h.pool, targetId).sessionIds).toEqual(['resident'])
+  })
+
+  it('refuses a session with running work and writes nothing', async () => {
+    const h = await moveHarness()
+    h.ctx.on('workspace/session-activity', async () => [{ kind: 'turn' }])
+    await expect(h.registry.moveSession(brandString<SessionId>('moved'), targetId))
+      .rejects.toBeInstanceOf(WorkspaceActiveSessionError)
+    expect(storedRecord(h.pool, sourceId).sessionIds).toEqual(['moved', 'other'])
+    expect(storedRecord(h.pool, targetId).sessionIds).toEqual(['resident'])
+  })
+
+  it('restores the source account when the target write fails', async () => {
+    const pool = new MemoryMediaPool()
+    const inner = new MemoryStorageBackend(pool)
+    let failPuts = false
+    const backend: StorageBackend = {
+      kv: {
+        open: async (descriptor) => {
+          const unit = await inner.kv.open(descriptor)
+          return {
+            loadAll: () => unit.loadAll(),
+            putRecord: async (table, key, value) => {
+              if (failPuts) throw new Error('injected target write failure')
+              await unit.putRecord(table, key, value)
+            },
+            deleteRecord: (table, key) => unit.deleteRecord(table, key),
+            deleteRecords: (table, keys) => unit.deleteRecords(table, keys),
+            setGlobal: value => unit.setGlobal(value),
+            close: () => unit.close(),
+          }
+        },
+      },
+      close: () => inner.close(),
+    }
+    const h = await moveHarness({ pool, backend })
+    failPuts = true
+    await expect(h.registry.moveSession(brandString<SessionId>('moved'), targetId))
+      .rejects.toThrow('injected target write failure')
+    failPuts = false
+    expect(storedRecord(h.pool, sourceId).sessionIds).toEqual(['moved', 'other'])
+    expect(storedRecord(h.pool, targetId).sessionIds).toEqual(['resident'])
+    expect(h.registry.projectOf(brandString<SessionId>('moved'))).toBe(h.source)
   })
 })
 

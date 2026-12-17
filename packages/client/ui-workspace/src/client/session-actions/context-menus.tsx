@@ -8,11 +8,21 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type {} from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type {
   ArchiveSessionInjected, ForkSessionInjected, PinSessionInjected, RenameSessionInjected, SessionIdInjected,
+  SessionDeleteDialogRequest, SessionMoveDialogRequest,
 } from '../contract/slots.ts'
 
 type Actions = Omit<PinSessionInjected & ArchiveSessionInjected, 'hooks'>
   & ForkSessionInjected & RenameSessionInjected & SessionIdInjected
   & { readonly markSession: (sessionId: SessionId, unread: boolean) => void }
+  & {
+    readonly requestSessionMove: (request: SessionMoveDialogRequest) => void
+    /** Open the permanent-delete confirmation for one row. */
+    readonly requestSessionDelete: (request: SessionDeleteDialogRequest) => void
+    /** Whether the row is a delegated child; those belong to their parent conversation. */
+    readonly isSubagent: (sessionId: ContextMenuTargetMap['session']['sessionId']) => boolean
+    /** Restrict the browser search to this row's Session. */
+    readonly searchSession: (sessionId: SessionId, displayTitle: string) => void
+  }
 
 /**
  * Register built-in actions while retaining the legacy Slot for external components.
@@ -69,6 +79,34 @@ export function registerSessionMenus(ctx: Context, actions: Actions): void {
     id: 'fork', label: t('menu.fork'), icon: { key: 'workspace.fork' }, commandId: 'session.fork' as ShortcutCommandId,
     run: () => { actions.forkSession(target.sessionId) },
   }] : [])
+  register('move', 400, ['session/moveToWorkspace'], (target) => {
+    // An archived row keeps only its restore path, and a move needs somewhere
+    // to go: another registered project, or any project for an ungrouped row.
+    if (archived(target) || !allowed(target, 'session/moveToWorkspace')) return []
+    const items = ctx.workspaces.list.getSnapshot().items
+    const current = items.find(workspace => workspace.sessionIds.includes(target.sessionId))
+    if (!items.some(workspace => workspace.workspaceId !== current?.workspaceId)) return []
+    return [{
+      id: 'move', label: t('menu.moveSession'), icon: { key: 'workspace.move' },
+      run: () => {
+        actions.requestSessionMove({
+          sessionIds: [target.sessionId],
+          displayTitle: target.displayTitle,
+          ...current === undefined ? {} : { currentWorkspaceId: current.workspaceId },
+        })
+      },
+    }]
+  })
+  register('search', 420, ['session/search'], (target) => {
+    // An archived row is not an openable result, so a search confined to it
+    // could only produce rows that refuse to open; the scope also needs the
+    // Host search permission it drives.
+    if (archived(target) || !allowed(target, 'session/search')) return []
+    return [{
+      id: 'search', label: t('menu.searchSession'), icon: { key: 'workspace.search' },
+      run: () => { actions.searchSession(target.sessionId, target.displayTitle) },
+    }]
+  })
   const copyId = (sessionId: SessionId, separatorBefore: boolean): MenuAction => ({
     id: 'copy', label: t('menu.sessionId'), icon: { key: 'workspace.copy' }, separatorBefore,
     run: () => actions.copySessionId(sessionId),
@@ -86,6 +124,18 @@ export function registerSessionMenus(ctx: Context, actions: Actions): void {
       icon: { key: restoring ? 'workspace.unarchive' : 'workspace.archive' }, separatorBefore: true, afterContent: true,
       ...restoring ? {} : { commandId: 'session.archive' as ShortcutCommandId },
       run: () => { (restoring ? actions.unarchiveSession : actions.archiveSession)(target.sessionId) },
+    }]
+  })
+  register('delete', 700, ['session/delete'], (target) => {
+    // A delegated child shares its parent conversation's lifetime, and the
+    // Host refuses it too; keep the row menu from offering an impossible action.
+    if (actions.isSubagent(target.sessionId) || !allowed(target, 'session/delete')) return []
+    return [{
+      id: 'delete', label: t('menu.deleteSession'), icon: { key: 'workspace.delete' },
+      danger: true, separatorBefore: true, afterContent: true,
+      run: () => {
+        actions.requestSessionDelete({ sessionId: target.sessionId, displayTitle: target.displayTitle })
+      },
     }]
   })
 }

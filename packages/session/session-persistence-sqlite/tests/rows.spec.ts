@@ -172,6 +172,7 @@ describe('plugin configuration', () => {
     const provider = new SqliteSessionPersistence(ctx, ctx, { root }, {
       hasStoredJsonl: async () => false, list: async () => [], stat: async () => undefined,
       prepare: async () => { throw new Error('no legacy history') },
+      delete: async () => {},
     })
     const writer = await provider.create(header)
     await writer.append([event(0), large(1)]); await writer.close()
@@ -299,7 +300,7 @@ describe('row corruption', () => {
     const writer = await logs.create(header)
     await writer.append(events(5)); await writer.close()
     const db = inspect()
-    db.exec('PRAGMA ignore_check_constraints = ON; DROP TRIGGER events_no_update; DROP TRIGGER events_no_delete')
+    db.exec('PRAGMA ignore_check_constraints = ON; DROP TRIGGER events_no_update')
     mutate(db, headSegment(db, id))
     const reader = await logs.open(id, 'read')
     onTestFinished(() => reader.close())
@@ -371,11 +372,11 @@ it('appends an empty batch without storing a row', async () => {
   expect(storedRows(db, headSegment(db, id)).map(row => row.seq)).toEqual([0])
 })
 
-it('refuses to update or delete a stored event row', async () => {
+it('refuses to update a stored event row but permits its deletion', async () => {
   const { logs, inspect } = await fixture()
   const writer = await logs.create(header)
   await writer.append(events(1)); await writer.close()
   const db = inspect()
   expect(() => { db.exec('UPDATE events SET time = 1') }).toThrow('events are append-only')
-  expect(() => { db.exec('DELETE FROM events') }).toThrow('events are append-only')
+  expect(() => { db.exec('DELETE FROM events') }).not.toThrow()
 })

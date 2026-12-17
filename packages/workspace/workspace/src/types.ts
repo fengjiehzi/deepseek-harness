@@ -24,6 +24,17 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
   interface RemoteErrorDetailsMap {
     /** No registration carries that Workspace identity. */
     'workspace/not-found': { readonly workspaceId: WorkspaceId }
+    /** A move named a target Workspace whose directory is no longer usable. */
+    'workspace/missing-directory': { readonly workspaceId: WorkspaceId; readonly path: string }
+    /**
+     * The Session still has running work — its own turn, a subagent, a
+     * background job, or an active schedule — so archiving or moving was
+     * refused without a write; `activity` names what must stop first.
+     */
+    'workspace/session-active': {
+      readonly sessionId: SessionId
+      readonly activity: readonly SessionActivity[]
+    }
   }
 }
 
@@ -61,10 +72,11 @@ export interface SessionActivity {
 
 /**
  * One workspace: a stable id over an existing directory, a display title, and
- * an ordered candidate account of sessions. Membership validates header cwd
- * against the workspace path, but preserves an existing account when its
- * fully qualified cwd is missing. Consumers only see this interface; the
- * implementation stays private.
+ * an ordered account of sessions. Membership is the record's account; attaching
+ * a new session validates its header cwd against the workspace path, while an
+ * explicit registry move adopts a session whose recorded cwd belongs to its
+ * original project. A missing header removes a session from every projection.
+ * Consumers only see this interface; the implementation stays private.
  */
 export interface Workspace {
   /** Stable record id (generated uuid). */
@@ -87,15 +99,12 @@ export interface Workspace {
   readonly updatedAt: string
 
   /**
-   * Header-validated sessions in manually owned order: a new session is
-   * prepended at attach, explicit reordering goes through
-   * `insertSessionBefore`, and activity never reorders. The durable candidate
-   * account is filtered synchronously: missing headers, invalid cwd values,
-   * and canonical cwd mismatches are never returned. A fully qualified cwd
-   * whose realpath or directory stat fails with ENOENT preserves an existing
-   * candidate, including a dangling symlink; other filesystem failures do not.
-   * A subsequent mutation prunes filtered candidates, not missing-directory
-   * candidates. This does not admit new sessions or recreate directories.
+   * Sessions in manually owned order: a new session is prepended at attach,
+   * explicit reordering goes through `insertSessionBefore`, and activity never
+   * reorders. The durable account is membership truth and is filtered
+   * synchronously to sessions the registry knows a header for; a session an
+   * explicit move recorded here keeps its place even though its recorded cwd
+   * still names the project it was created in.
    */
   readonly sessionIds: readonly SessionId[]
 
@@ -113,13 +122,13 @@ export interface Workspace {
   setTitle(title: string): Promise<void>
 
   /**
-   * Prepend a session to this workspace's candidate account. An already
-   * accounted id resolves without writing, aside from the durable
-   * filtered-candidate prune every accepted mutation performs. A new id's
-   * live or persisted
-   * header cwd must resolve to an existing directory equal to {@link path};
-   * unknown ids, missing or invalid cwd values, and mismatches reject without
-   * writing.
+   * Prepend a session to this workspace's account. An already accounted id
+   * resolves without writing, aside from the durable filtered-candidate prune
+   * every accepted mutation performs. A new id's live or persisted header cwd
+   * must resolve to an existing directory equal to {@link path}; unknown ids,
+   * missing or invalid cwd values, and mismatches reject without writing. An
+   * explicit registry move does not use this path; it adopts the session
+   * directly, because a moved session keeps its original recorded cwd.
    * @param sessionId - The session to record.
    * @returns resolution after durability.
    */

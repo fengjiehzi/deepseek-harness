@@ -464,13 +464,17 @@ export class SessionManager {
    * state to the list snapshot.
    * @param query - non-blank literal phrase.
    * @param signal - cancellation for superseded UI queries.
+   * @param sessionId - optional scope restricting hits to one Session.
    * @returns the Host result or a folded transport error.
    */
   async search(
     query: string,
     signal: AbortSignal,
+    sessionId?: SessionId,
   ): Promise<RemoteResult<{ items: SessionSearchResultItem[]; hasMore: boolean }>> {
-    const result = await this.remote.session.search({ query }, signal)
+    const result = await this.remote.session.search(
+      sessionId === undefined ? { query } : { query, sessionId }, signal,
+    )
     if (!result.ok) return result
     return {
       ok: true,
@@ -571,6 +575,41 @@ export class SessionManager {
       this.projectionStore(sessionId).apply('title', result.value.title, SessionSeq(result.value.seq))
     }
     return result
+  }
+
+  /**
+   * Move a Session into another Workspace. The Host owns the write; the caller
+   * refreshes the list so the row's project path and title fallback follow.
+   * @param opts - Session and target Workspace.
+   * @returns the Host receipt, or the Remote failure.
+   */
+  moveToWorkspace(
+    opts: { sessionId: SessionId; workspaceId: WorkspaceId },
+  ): Promise<RemoteResult<{ workspaceId: WorkspaceId; moved: boolean }>> {
+    return this.remote.session.moveToWorkspace(opts)
+  }
+
+  /**
+   * Delete one Session. On success the local row is removed immediately rather
+   * than waiting for the forwarded removal frame; the Host keeps the stored log
+   * until its undo window closes.
+   * @param sessionId - Session to delete.
+   * @returns the Host receipt, or the Remote failure.
+   */
+  async delete(sessionId: SessionId): Promise<RemoteResult<{ deleted: boolean }>> {
+    const result = await this.remote.session.delete({ sessionId })
+    if (result.ok) this.handleSessionRemoved(sessionId)
+    return result
+  }
+
+  /**
+   * Withdraw one accepted deletion while the Host's undo window is open. The
+   * Host kept the stored log, so the caller refreshes the list to return the row.
+   * @param sessionId - Session whose deletion should be withdrawn.
+   * @returns the Host receipt, or the Remote failure.
+   */
+  restore(sessionId: SessionId): Promise<RemoteResult<{ restored: boolean }>> {
+    return this.remote.session.restore({ sessionId })
   }
 
   /**

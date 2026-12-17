@@ -11,6 +11,7 @@ import type { SessionId, SessionOrigin, SessionSeq, SessionSeqCursor } from '@de
 import type { SessionProjectionMap, SessionProjectionSummaryExcluded, SessionProjectionSummaryValues } from '@deepseek-ai/dsh-session-projection/types'
 import type { Principal } from '@deepseek-ai/dsh-typert-protocol'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
+import type { SessionActivity } from '@deepseek-ai/dsh-workspace/types'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 
 export type { SessionListMetadata } from '@deepseek-ai/dsh-session-query/types'
@@ -107,8 +108,58 @@ export interface SessionSummary {
   readonly blank: boolean
   readonly parentSessionId?: SessionId
   readonly origin?: SessionOrigin
+  /**
+   * The Session's project directory: the path of the Workspace that owns it,
+   * or the directory recorded at creation when it belongs to none. A Session
+   * explicitly moved to another project reports the target project's path
+   * here while its stored header keeps the directory recorded at creation.
+   */
   readonly cwd?: string
   readonly projections?: SessionProjectionHints
+}
+
+/** Move one existing Session into another Workspace, preserving the Session itself. */
+export interface SessionMoveRequest {
+  readonly sessionId: SessionId
+  /** Target Workspace that should own the Session. */
+  readonly workspaceId: WorkspaceId
+}
+
+/** Receipt after one Session move. */
+export interface SessionMoveValue {
+  /** The Workspace the Session now belongs to. */
+  readonly workspaceId: WorkspaceId
+  /** False when the Session already belonged to the target and nothing was written. */
+  readonly moved: boolean
+}
+
+/** Delete one ordinary Session, hiding it at once and removing its stored log after the undo window. */
+export interface SessionDeleteRequest {
+  readonly sessionId: SessionId
+}
+
+/** Receipt after one accepted Session deletion. */
+export interface SessionDeleteValue {
+  /**
+   * True when this call accepted the Session for deletion; false when it was
+   * already absent. An accepted deletion stays restorable until its undo
+   * window closes.
+   */
+  readonly deleted: boolean
+}
+
+/** Withdraw one accepted Session deletion while its undo window is open. */
+export interface SessionRestoreRequest {
+  readonly sessionId: SessionId
+}
+
+/** Receipt after one restore request. */
+export interface SessionRestoreValue {
+  /**
+   * True when this call cancelled an armed deletion; false when the window had
+   * already closed and the stored log is gone.
+   */
+  readonly restored: boolean
 }
 
 /** One session-content search result. */
@@ -150,6 +201,13 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
     'session/title-invalid': { readonly sessionId: SessionId }
     'session/fork-unavailable': { readonly sessionId: SessionId }
     'session/migration-required': { readonly sessionId: SessionId }
+    /** The Session still runs work, so deleting it would strand that work; stop it first. */
+    'session/delete-active': {
+      readonly sessionId: SessionId
+      readonly activity: readonly SessionActivity[]
+    }
+    /** Subagent Sessions belong to their parent conversation and are not deleted on their own. */
+    'session/delete-subagent': { readonly sessionId: SessionId }
     'subagent/not-found': {
       readonly parentSessionId: SessionId
       readonly childSessionId: SessionId
@@ -199,6 +257,11 @@ export interface SessionListValue {
 /** Session search request. */
 export interface SessionSearchRequest {
   readonly query: string
+  /**
+   * Restrict the search to one visible Session. A Session outside the visible
+   * set yields no results; omission searches every visible Session.
+   */
+  readonly sessionId?: SessionId
 }
 
 /** Session search response value. */

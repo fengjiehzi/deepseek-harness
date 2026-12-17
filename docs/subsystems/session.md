@@ -1196,7 +1196,7 @@ resolveAgent(sessionId: SessionId): Promise<ApiSessionAgentResult>
  * Search visible Session content without resuming an Agent. A non-owner
  * receives only the hits whose Session `allows()` admits; `hasMore`
  * describes the bounded result before that filtering.
- * @param request - literal message-content query.
+ * @param request - literal message-content query and an optional Session scope.
  * @param signal - cancellation for list and search reads.
  * @returns authorized bounded Session search results.
  */
@@ -1222,6 +1222,39 @@ resolveAgent(sessionId: SessionId): Promise<ApiSessionAgentResult>
  * @returns the accepted title and durable event sequence.
  */
 @Remote('rename') rename(request: SessionRenameRequest): Promise<SessionRenameValue>
+
+/**
+ * Move one existing Session into another Workspace after explicitly resuming
+ * it. The same Session, its history, and its identity are kept; the target
+ * project becomes the directory later turns operate in.
+ * @param request - Session identity and target Workspace.
+ * @returns the target Workspace and whether ownership changed.
+ * @throws when the Session is running (`session/agent-busy`), has other
+ * running work (`workspace/session-active`), or the target directory is
+ * unavailable (`workspace/missing-directory`).
+ */
+@Remote('moveToWorkspace') moveToWorkspace(request: SessionMoveRequest): Promise<SessionMoveValue>
+
+/**
+ * Delete one ordinary Session: hide it at once, then remove its stored log
+ * and derived state when the undo window closes. The Session must be idle; a
+ * delegated child Session is refused because its parent conversation owns it.
+ * @param request - Session identity to delete.
+ * @returns whether this call accepted the Session for deletion; an accepted
+ * Session stays restorable until its undo window closes.
+ * @throws when the Session still runs work (`session/delete-active`), is a
+ * subagent conversation (`session/delete-subagent`), or storage fails.
+ */
+@Remote('delete') delete(request: SessionDeleteRequest): Promise<SessionDeleteValue>
+
+/**
+ * Withdraw one accepted deletion while its undo window is open: the stored
+ * log was never removed, so the Session returns to every list.
+ * @param request - Session whose deletion should be withdrawn.
+ * @returns whether an armed deletion was cancelled; a closed window keeps the
+ * Session deleted.
+ */
+@Remote('restore') restore(request: SessionRestoreRequest): SessionRestoreValue
 
 /**
  * Fork one cold-readable exact event prefix into a new Session. An omitted

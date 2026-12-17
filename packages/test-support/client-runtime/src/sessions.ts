@@ -315,7 +315,7 @@ export class TestSessions implements ISessions {
 
   /** Calls observed on the service-level face, newest last. */
   readonly calls: {
-    method: 'create' | 'refreshProjections' | 'refresh' | 'search' | 'fork'
+    method: 'create' | 'refreshProjections' | 'refresh' | 'search' | 'fork' | 'moveToWorkspace' | 'delete' | 'restore'
     args: unknown[]
   }[] = []
 
@@ -685,6 +685,40 @@ export class TestSessions implements ISessions {
   fork(opts: Parameters<ISessions['fork']>[0]): Promise<SessionId> {
     this.calls.push({ method: 'fork', args: [opts] })
     return Promise.resolve(opts.sessionId)
+  }
+
+  /**
+   * Recorded move stub: the fixture catalog is owned by the bench, so no row
+   * changes (benches asserting the full move drive the production service).
+   * @param opts - Session and target Workspace.
+   * @returns resolution after the call is recorded.
+   */
+  moveToWorkspace(opts: Parameters<ISessions['moveToWorkspace']>[0]): Promise<void> {
+    this.calls.push({ method: 'moveToWorkspace', args: [opts] })
+    return Promise.resolve()
+  }
+
+  /**
+   * Recorded delete stub: the fixture catalog is owned by the bench, so no
+   * row changes (benches asserting the full deletion drive the production
+   * service).
+   * @param sessionId - Session to delete.
+   * @returns resolution after the call is recorded.
+   */
+  delete(sessionId: SessionId): Promise<void> {
+    this.calls.push({ method: 'delete', args: [sessionId] })
+    return Promise.resolve()
+  }
+
+  /**
+   * Recorded restore stub: the fixture catalog is owned by the bench, so no
+   * row returns (benches asserting the full undo drive the production service).
+   * @param sessionId - Session whose deletion should be withdrawn.
+   * @returns false, because the fixture never armed a deletion.
+   */
+  restore(sessionId: SessionId): Promise<boolean> {
+    this.calls.push({ method: 'restore', args: [sessionId] })
+    return Promise.resolve(false)
   }
 
   /**

@@ -432,6 +432,20 @@ abstract stat(id: SessionId, options?: SessionPersistenceStatOptions): Promise<S
  * @returns one snapshot per stored session.
  */
 abstract list(options?: SessionPersistenceListOptions): Promise<readonly SessionPersistenceSnapshot[]>
+
+/**
+ * Permanently remove one stored session and every physical generation of its
+ * log. Deletion is irreversible and idempotent: an id absent from storage
+ * resolves without work, so a caller may retry after an interrupted attempt.
+ * The backend refuses while another writer owns the session
+ * ({@link SessionAlreadyOwnedError}) and verifies each selected artifact's
+ * header identity before removing it, so a path collision cannot delete an
+ * unrelated log.
+ * @param id - the stored session to remove.
+ * @param options - optional cancellation, honored before the first removal.
+ * @returns resolution once no artifact for the id remains.
+ */
+abstract delete(id: SessionId, options?: SessionPersistenceDeleteOptions): Promise<void>
 ```
 
 Types: [SessionId](core.md)

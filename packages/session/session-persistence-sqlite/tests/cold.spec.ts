@@ -510,7 +510,7 @@ it('skips in-store active handles and aborts duplicate or modified evictions cle
       resumeSecond.resolve(undefined)
       await pausedThird.promise
       // Corrupt third's first event row AFTER archiveHistory read it, so cold/record passes and cold/evict updates 1 != 2 rows.
-      f.inspect.exec("DROP TRIGGER events_no_delete; DELETE FROM events WHERE seq = 0 AND segment_id = (SELECT head_segment_id FROM sessions WHERE session_id = 'third')")
+      f.inspect.exec("DELETE FROM events WHERE seq = 0 AND segment_id = (SELECT head_segment_id FROM sessions WHERE session_id = 'third')")
       // A Segment holding a `codec = 255` set-aside row is excluded by SQL without warning.
       const setAsideId = SessionId('set-aside-unreadable')
       await f.write({ ...header, id: setAsideId }, [event])
@@ -1046,6 +1046,7 @@ it('covers SqliteSessionPersistence default 30-day archiving, warning logs, and 
   const persistence = new SqliteSessionPersistence(ctx, ctx, { root, coldAfterDays: 0 }, {
     hasStoredJsonl: async () => false, list: async () => [], stat: async () => undefined,
     prepare: async () => { throw new Error('no legacy history') },
+    delete: async () => {},
   })
   await persistence.start()
   const w = await persistence.create(header)
@@ -1063,6 +1064,7 @@ it('covers SqliteSessionPersistence default 30-day archiving, warning logs, and 
   const persistence2 = new SqliteSessionPersistence(ctx2, ctx2, { root }, {
     hasStoredJsonl: async () => false, list: async () => [], stat: async () => undefined,
     prepare: async () => { throw new Error('no legacy history') },
+    delete: async () => {},
   })
   await persistence2.start()
   await expect.poll(() => warn2.mock.calls.some(([msg]) => String(msg).includes('SQLite Session archive maintenance failed'))).toBe(true)

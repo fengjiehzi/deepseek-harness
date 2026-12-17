@@ -31,6 +31,9 @@ import type {} from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-persistence'
 import type {} from '@deepseek-ai/dsh-session-projection'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
+// Type-only: the optional `workspaceRegistry` Context merge; read through
+// `ctx.get`, so a composition without Workspaces keeps the header fallback.
+import type {} from '@deepseek-ai/dsh-workspace'
 import { Remote, RemoteError, TypertRemoteService, type TypertLookup } from '@deepseek-ai/dsh-typert-protocol'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import { WorkspaceChangeFeed } from './changes.ts'
@@ -89,7 +92,7 @@ async function workspaceFileScopeOf(
   const stored = await ctx.get('sessionPersistence')?.stat(sessionId, signal === undefined ? undefined : { signal })
   if (stored === undefined) return undefined
   const cached = ctx.get('sessionProjections')?.getProjectionsFromCache(stored.header, ['workingDirectory'])?.values.workingDirectory
-  return { sessionId, workspaceRoot: cached ?? stored.header.cwd ?? ctx.sandboxPolicy.workspaceRoot }
+  return { sessionId, workspaceRoot: ctx.get('workspaceRegistry')?.projectOf(sessionId) ?? cached ?? stored.header.cwd ?? ctx.sandboxPolicy.workspaceRoot }
 }
 
 declare module '@deepseek-ai/dsh-typert-protocol' {

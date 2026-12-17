@@ -49,18 +49,24 @@ import type {
   SessionControlFrame,
   SessionCreateRequest,
   SessionCreateValue,
+  SessionDeleteRequest,
+  SessionDeleteValue,
   SessionForkRequest,
   SessionForkValue,
   SessionFollowFrame,
   SessionFollowRequest,
   SessionListRequest,
   SessionListValue,
+  SessionMoveRequest,
+  SessionMoveValue,
   SessionEventsPage,
   SessionPageRequest,
   SessionPromptRequest,
   SessionPromptValue,
   SessionRenameRequest,
   SessionRenameValue,
+  SessionRestoreRequest,
+  SessionRestoreValue,
   SessionSearchRequest,
   SessionSearchValue,
   SessionSelectModelRequest,
@@ -78,6 +84,9 @@ export interface TestSessionRemote {
   create(request: SessionCreateRequest): Promise<RemoteResult<SessionCreateValue>>
   selectModel(request: SessionSelectModelRequest): Promise<RemoteResult<SessionSelectModelValue>>
   rename(request: SessionRenameRequest): Promise<RemoteResult<SessionRenameValue>>
+  moveToWorkspace(request: SessionMoveRequest): Promise<RemoteResult<SessionMoveValue>>
+  delete(request: SessionDeleteRequest): Promise<RemoteResult<SessionDeleteValue>>
+  restore(request: SessionRestoreRequest): Promise<RemoteResult<SessionRestoreValue>>
   fork(request: SessionForkRequest): Promise<RemoteResult<SessionForkValue>>
   prompt(request: SessionPromptRequest, signal?: AbortSignal): Promise<RemoteResult<SessionPromptValue>>
   attachment(request: SessionAttachmentRequest): Promise<RemoteResult<SessionAttachmentValue>>
@@ -96,6 +105,7 @@ export interface TestSessionRemoteDefaults {
   readonly cwd: string
   readonly saveDefaultModelSelection?: (selection: AgentModelSelection) => void | Promise<void>
   readonly listWorkSliceMs?: number
+  readonly deleteUndoWindowMs?: number
 }
 
 const installed = new WeakMap<Context, SessionController>()
@@ -382,6 +392,18 @@ async function installControllers(
       retirePrompt: () => {},
     } as never)
   }
+  // The list and fork paths ask the composed Workspace registry which project
+  // owns a Session; a harness without one keeps the recorded-header fallback.
+  if (ctx.get('workspaceRegistry') === undefined) {
+    ctx.provide('workspaceRegistry', {
+      get: () => undefined,
+      list: () => [],
+      archivedSessionIds: [],
+      pinnedSessionIds: [],
+      projectOf: () => undefined,
+      forgetSession: async () => {},
+    } as never)
+  }
   await installSessionReadTestServices(ctx)
   if (ctx.get('remoteAccess') === undefined) new RemoteAccessService(ctx)
   const cwd = vi.spyOn(process, 'cwd').mockReturnValue(defaults.cwd)
@@ -396,6 +418,7 @@ async function installControllers(
       ctx,
       {
         ...defaults.listWorkSliceMs === undefined ? {} : { listWorkSliceMs: defaults.listWorkSliceMs },
+        ...defaults.deleteUndoWindowMs === undefined ? {} : { deleteUndoWindowMs: defaults.deleteUndoWindowMs },
       },
     )
     await controller.initialize()
@@ -452,6 +475,9 @@ export async function createSessionTestRemote(
     create: request => remoteResult(() => direct.create(request)),
     selectModel: request => remoteResult(() => direct.selectModel(request)),
     rename: request => remoteResult(() => direct.rename(request)),
+    moveToWorkspace: request => remoteResult(() => direct.moveToWorkspace(request)),
+    delete: request => remoteResult(() => direct.delete(request)),
+    restore: request => remoteResult(() => direct.restore(request)),
     fork: request => remoteResult(() => direct.fork(request)),
     prompt: (request, signal = new AbortController().signal) => remoteResult(
       () => direct.prompt(request, signal),

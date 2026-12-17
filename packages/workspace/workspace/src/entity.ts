@@ -40,13 +40,15 @@ export interface WorkspaceEntityHost {
   table(): KvTable<WorkspaceId, WorkspaceRecord>
 
   /**
-   * Validate an already-accounted session, preserving ownership when its fully
-   * qualified cwd cannot resolve because a path component is missing.
-   * @param id - Session already present in this workspace's candidate account.
-   * @param path - Workspace's stored canonical directory.
+   * Whether a session is known to the registry at all. The record account is
+   * ownership truth, so the recorded cwd no longer decides membership: an
+   * explicit move to another workspace is exactly an account entry whose
+   * recorded cwd belongs to the original project. Only a session with no known
+   * header is dropped.
+   * @param id - Session present in this workspace's candidate account.
    * @returns whether the candidate remains a member.
    */
-  candidateMatches(id: SessionId, path: string): boolean
+  candidateKnown(id: SessionId): boolean
 
   /**
    * Read one stored session header for attach validation.
@@ -108,7 +110,7 @@ export class WorkspaceEntity implements Workspace {
   }
 
   get sessionIds(): readonly SessionId[] {
-    return this.record.sessionIds.filter(id => this.host.candidateMatches(id, this.record.path))
+    return this.record.sessionIds.filter(id => this.host.candidateKnown(id))
   }
 
   /** Reads the registry's startup and attach-time header index without persistence I/O. */
@@ -125,6 +127,8 @@ export class WorkspaceEntity implements Workspace {
     // id: the cwd fact was checked when it first attached and both inputs
     // (stored header cwd, workspace path) are immutable. Membership itself is
     // decided on the write chain inside `mutate`, never on this snapshot.
+    // Explicit moves use `adoptSession` instead, because a moved session keeps
+    // the cwd of its original project.
     if (!this.record.sessionIds.includes(sessionId)) {
       const header = await this.host.readSessionHeader(sessionId)
       if (header.cwd === undefined) {
@@ -162,6 +166,37 @@ export class WorkspaceEntity implements Workspace {
       : { ...record, sessionIds: [sessionId, ...record.sessionIds] })
   }
 
+  /**
+   * Record an explicitly moved session in this account without the cwd
+   * validation {@link attachSession} performs: a move keeps the recorded cwd of
+   * its original project, so the usual path check would reject it. Only the
+   * registry's move operation calls this, after it proved the session exists;
+   * membership itself is decided on the write chain inside `mutate`.
+   * @param sessionId - The session to adopt.
+   * @param beforeSessionId - Accounted anchor to insert before; omitted prepends.
+   * @returns resolution after durability.
+   */
+  async adoptSession(sessionId: SessionId, beforeSessionId?: SessionId): Promise<void> {
+    await this.mutate((record) => {
+      if (record.sessionIds.includes(sessionId)) return record
+      if (beforeSessionId !== undefined && !record.sessionIds.includes(beforeSessionId)) {
+        throw new WorkspaceMoveInvalidError(
+          `cannot adopt session '${sessionId}' before '${beforeSessionId}' in workspace '${record.path}': `
+          + 'the anchor session is not accounted',
+        )
+      }
+      const at = beforeSessionId === undefined ? 0 : record.sessionIds.indexOf(beforeSessionId)
+      return {
+        ...record,
+        sessionIds: [
+          ...record.sessionIds.slice(0, at),
+          sessionId,
+          ...record.sessionIds.slice(at),
+        ],
+      }
+    })
+  }
+
   async insertSessionBefore(sessionId: SessionId, beforeSessionId?: SessionId): Promise<void> {
     await this.mutate((record) => {
       if (!record.sessionIds.includes(sessionId)) {
@@ -191,6 +226,21 @@ export class WorkspaceEntity implements Workspace {
       : record)
   }
 
+  /**
+   * Restore one exact account snapshot. Only the registry's failed move calls
+   * this: it is the one way to put a session back at its former position after
+   * the target account refused the adopt.
+   * @param sessionIds - The complete account to restore.
+   * @returns resolution after durability.
+   */
+  async restoreSessionAccount(sessionIds: readonly SessionId[]): Promise<void> {
+    await this.mutate(record =>
+      sessionIds.length === record.sessionIds.length
+      && sessionIds.every((id, index) => id === record.sessionIds[index])
+        ? record
+        : { ...record, sessionIds: [...sessionIds] })
+  }
+
   async status(): Promise<'ok' | 'missing-dir'> {
     try {
       return (await stat(this.record.path)).isDirectory() ? 'ok' : 'missing-dir'
@@ -218,9 +268,7 @@ export class WorkspaceEntity implements Workspace {
     try {
       next = await this.host.table().update(this.id, (current) => {
         const changed = fn(current)
-        const sessionIds = changed.sessionIds.filter(
-          id => this.host.candidateMatches(id, changed.path),
-        )
+        const sessionIds = changed.sessionIds.filter(id => this.host.candidateKnown(id))
         if (changed === current && sessionIds.length === current.sessionIds.length) {
           throw unchangedSentinel
         }

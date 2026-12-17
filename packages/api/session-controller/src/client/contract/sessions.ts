@@ -129,15 +129,44 @@ export interface ISessions {
    */
   refresh(): Promise<void>
   /**
+   * Move one existing Session into another Workspace. The same Session, its
+   * history, and its identity are kept; the target project becomes the
+   * directory later turns operate in, and the refreshed list reports the target
+   * path. A Session with running work is refused.
+   * @param opts - Session and target Workspace.
+   * @throws {SessionMoveError} carrying the Host refusal code and details.
+   */
+  moveToWorkspace(opts: { sessionId: SessionId; workspaceId: WorkspaceId }): Promise<void>
+  /**
+   * Delete one ordinary Session: it disappears from every list at once, and its
+   * stored log is removed when the Host's undo window closes. The Session stops
+   * first; Workspace, archive, and pin references drop as the log is removed. A
+   * Session with running work is refused; an already absent Session resolves.
+   * @param sessionId - Session to delete.
+   * @throws {SessionDeleteError} carrying the Host refusal code and details.
+   */
+  delete(sessionId: SessionId): Promise<void>
+  /**
+   * Withdraw one accepted deletion while the Host's undo window is open: the
+   * stored log was never removed, so the refreshed list returns the row.
+   * @param sessionId - Session whose deletion should be withdrawn.
+   * @returns whether the Host cancelled the deletion; false means the window
+   * closed and the Session is gone.
+   * @throws {SessionDeleteError} carrying the Host failure.
+   */
+  restore(sessionId: SessionId): Promise<boolean>
+  /**
    * Search the Host's visible message-content index. Results stay
    * request-local; the list snapshot remains the metadata authority.
    * @param query - non-blank literal phrase.
    * @param signal - cancellation for a superseded search.
+   * @param sessionId - optional scope restricting hits to one visible Session.
    * @returns bounded results, or a business/transport error.
    */
   search(
     query: string,
     signal: AbortSignal,
+    sessionId?: SessionId,
   ): Promise<RemoteResult<{ items: SessionSearchResultItem[]; hasMore: boolean }>>
   /**
    * Fork a session from an exact inclusive prefix of the source; on

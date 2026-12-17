@@ -568,11 +568,13 @@ export function sessionSearchIndex(
   archivedSessionIds: readonly SessionId[],
   archivedFilter: ArchivedFilter,
   previous?: TextSearchIndex<SessionSummary>,
+  scope?: SessionId,
 ): TextSearchIndex<SessionSummary> {
   const archived = new Set(archivedSessionIds)
   const current = currentRowSessionId(list)
   const labelOf = workspaceLabels(workspaces)
   const visible = list.ids.filter((id) => {
+    if (scope !== undefined && id !== scope) return false
     const summary = list.byId[id]
     return summary !== undefined && !summary.blank && sessionVisible(summary, current, archived, archivedFilter)
   })

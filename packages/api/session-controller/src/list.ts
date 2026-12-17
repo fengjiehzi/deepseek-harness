@@ -97,7 +97,7 @@ export class ApiSessionList {
       formatStatus: 'current',
       running: this.ctx.agents.get(session.id)?.status === 'running',
       blank: metadata.blank,
-      ...listFields(session.header),
+      ...listFields(session.header, this.projectDirectory(session.header)),
       ...(projections === undefined ? {} : { projections }),
     }
   }
@@ -153,18 +153,29 @@ export class ApiSessionList {
       running: false,
       // A large, metadata-less, or inaccessible cache miss remains unknown and visible.
       blank: metadata?.blank ?? false,
-      ...listFields(header),
+      ...listFields(header, this.projectDirectory(header)),
       ...(projections === undefined ? {} : { projections }),
     }
+  }
+
+  /**
+   * The Session's project directory: the Workspace that accounts for it, or the
+   * directory recorded at creation. The account is authority, so an explicitly
+   * moved Session reports its target project while the stored header keeps the
+   * directory recorded at creation.
+   */
+  private projectDirectory(header: SessionHeader): string | undefined {
+    return this.ctx.workspaceRegistry.projectOf(header.id) ?? header.cwd
   }
 
   /**
    * Search current visible message content without activating any matching Session.
    * @param query - literal message-content query.
    * @param signal - cancellation for list and search reads.
+   * @param sessionId - optional scope restricting hits to one visible Session.
    * @returns authorized bounded Session search results.
    */
-  async search(query: string, signal: AbortSignal): Promise<SessionSearchValue> {
+  async search(query: string, signal: AbortSignal, sessionId?: SessionId): Promise<SessionSearchValue> {
     const normalizedQuery = normalizeSearchQuery(query)
     signal.throwIfAborted()
     const provider = this.ctx.get('sessionQuery')
@@ -182,6 +193,11 @@ export class ApiSessionList {
       const visibleIds = new Set(visible
         .filter(record => record.header.cwd !== undefined && record.header.origin !== 'subagent' && record.header.origin !== 'side')
         .map(record => record.header.id))
+      if (sessionId !== undefined) {
+        if (!visibleIds.has(sessionId)) return { items: [], hasMore: false }
+        visibleIds.clear()
+        visibleIds.add(sessionId)
+      }
       if (visibleIds.size === 0) return { items: [], hasMore: false }
       const authorized: SessionSearchItem[] = []
       const acceptedIds = new Set<SessionId>()
@@ -340,7 +356,7 @@ function updatedAt(header: SessionHeader, metadata: SessionListMetadata | undefi
   return Math.max(header.createdAt, metadata?.lastPromptAt ?? 0)
 }
 
-function listFields(header: SessionHeader): {
+function listFields(header: SessionHeader, projectDirectory: string | undefined): {
   readonly parentSessionId?: SessionId
   readonly origin?: SessionOrigin
   readonly cwd?: string
@@ -348,6 +364,6 @@ function listFields(header: SessionHeader): {
   return {
     ...(header.parentSession === undefined ? {} : { parentSessionId: header.parentSession }),
     ...(header.origin === undefined ? {} : { origin: header.origin }),
-    ...(header.cwd === undefined ? {} : { cwd: header.cwd }),
+    ...(projectDirectory === undefined ? {} : { cwd: projectDirectory }),
   }
 }

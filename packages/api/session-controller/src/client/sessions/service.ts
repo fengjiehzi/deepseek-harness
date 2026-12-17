@@ -102,6 +102,38 @@ export class SessionForkError extends Error {
   }
 }
 
+/** Structured delete or restore failure; `rpcError.code` names the refusal. */
+export class SessionDeleteError extends Error {
+  override readonly name = 'SessionDeleteError'
+
+  /**
+   * @param rpcError - Host business or folded transport error.
+   * @param sessionId - the session the delete addressed.
+   */
+  constructor(
+    readonly rpcError: RemoteFailure,
+    readonly sessionId: SessionId,
+  ) {
+    super(`session delete failed: ${rpcError.code}: ${rpcError.message}`)
+  }
+}
+
+/** Structured session-move failure; `rpcError.code` names the refusal. */
+export class SessionMoveError extends Error {
+  override readonly name = 'SessionMoveError'
+
+  /**
+   * @param rpcError - Host business or folded transport error.
+   * @param sessionId - the session the move addressed.
+   */
+  constructor(
+    readonly rpcError: RemoteFailure,
+    readonly sessionId: SessionId,
+  ) {
+    super(`session move failed: ${rpcError.code}: ${rpcError.message}`)
+  }
+}
+
 /** Identity-stable logical binding for one materialized Client Session. */
 export interface SessionBinding {
   readonly sessionId: SessionId
@@ -380,17 +412,60 @@ export class ClientSessions implements ISessions {
   }
 
   /**
+   * Move one existing Session into another Workspace. The same Session, its
+   * history, and its identity are kept; the target project becomes the
+   * directory later turns operate in. The Host-authoritative list is refreshed
+   * before resolution so the row's project path and title fallback are current.
+   * @param opts - Session and target Workspace.
+   * @throws {SessionMoveError} carrying the Host refusal code and details.
+   */
+  async moveToWorkspace(opts: { sessionId: SessionId; workspaceId: WorkspaceId }): Promise<void> {
+    const result = await this.manager.moveToWorkspace(opts)
+    if (!result.ok) throw new SessionMoveError(result.error, opts.sessionId)
+    await this.refresh()
+  }
+
+  /**
+   * Delete one Session from the Host and remove its local row. The Host keeps
+   * the stored log until its undo window closes, so {@link restore} can still
+   * withdraw the deletion.
+   * @param sessionId - Session to delete.
+   * @throws {SessionDeleteError} carrying the Host refusal code and details.
+   */
+  async delete(sessionId: SessionId): Promise<void> {
+    const result = await this.manager.delete(sessionId)
+    if (!result.ok) throw new SessionDeleteError(result.error, sessionId)
+    this.projectList()
+  }
+
+  /**
+   * Withdraw one accepted deletion while the Host's undo window is open,
+   * refreshing the list so the row returns.
+   * @param sessionId - Session whose deletion should be withdrawn.
+   * @returns whether the Host cancelled the deletion; false means it is gone.
+   * @throws {SessionDeleteError} carrying the Host failure.
+   */
+  async restore(sessionId: SessionId): Promise<boolean> {
+    const result = await this.manager.restore(sessionId)
+    if (!result.ok) throw new SessionDeleteError(result.error, sessionId)
+    if (result.value.restored) await this.refresh()
+    return result.value.restored
+  }
+
+  /**
    * Search the Host's visible message-content index. Results stay
    * request-local; the list snapshot remains the metadata authority.
    * @param query - non-blank literal phrase.
    * @param signal - cancellation for a superseded search.
+   * @param sessionId - optional scope restricting hits to one Session.
    * @returns bounded results or a business/transport error.
    */
   search(
     query: string,
     signal: AbortSignal,
+    sessionId?: SessionId,
   ): Promise<RemoteResult<{ items: SessionSearchResultItem[]; hasMore: boolean }>> {
-    return this.manager.search(query, signal)
+    return this.manager.search(query, signal, sessionId)
   }
 
   /**

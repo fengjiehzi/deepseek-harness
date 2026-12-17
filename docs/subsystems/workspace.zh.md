@@ -25,10 +25,11 @@ type WorkspaceId = Branded<'WorkspaceId'>
 ```ts type-equiv
 /**
  * One workspace: a stable id over an existing directory, a display title, and
- * an ordered candidate account of sessions. Membership validates header cwd
- * against the workspace path, but preserves an existing account when its
- * fully qualified cwd is missing. Consumers only see this interface; the
- * implementation stays private.
+ * an ordered account of sessions. Membership is the record's account; attaching
+ * a new session validates its header cwd against the workspace path, while an
+ * explicit registry move adopts a session whose recorded cwd belongs to its
+ * original project. A missing header removes a session from every projection.
+ * Consumers only see this interface; the implementation stays private.
  */
 interface Workspace {
   /** Stable record id (generated uuid). */
@@ -51,15 +52,12 @@ interface Workspace {
   readonly updatedAt: string
 
   /**
-   * Header-validated sessions in manually owned order: a new session is
-   * prepended at attach, explicit reordering goes through
-   * `insertSessionBefore`, and activity never reorders. The durable candidate
-   * account is filtered synchronously: missing headers, invalid cwd values,
-   * and canonical cwd mismatches are never returned. A fully qualified cwd
-   * whose realpath or directory stat fails with ENOENT preserves an existing
-   * candidate, including a dangling symlink; other filesystem failures do not.
-   * A subsequent mutation prunes filtered candidates, not missing-directory
-   * candidates. This does not admit new sessions or recreate directories.
+   * Sessions in manually owned order: a new session is prepended at attach,
+   * explicit reordering goes through `insertSessionBefore`, and activity never
+   * reorders. The durable account is membership truth and is filtered
+   * synchronously to sessions the registry knows a header for; a session an
+   * explicit move recorded here keeps its place even though its recorded cwd
+   * still names the project it was created in.
    */
   readonly sessionIds: readonly SessionId[]
 
@@ -77,13 +75,13 @@ interface Workspace {
   setTitle(title: string): Promise<void>
 
   /**
-   * Prepend a session to this workspace's candidate account. An already
-   * accounted id resolves without writing, aside from the durable
-   * filtered-candidate prune every accepted mutation performs. A new id's
-   * live or persisted
-   * header cwd must resolve to an existing directory equal to {@link path};
-   * unknown ids, missing or invalid cwd values, and mismatches reject without
-   * writing.
+   * Prepend a session to this workspace's account. An already accounted id
+   * resolves without writing, aside from the durable filtered-candidate prune
+   * every accepted mutation performs. A new id's live or persisted header cwd
+   * must resolve to an existing directory equal to {@link path}; unknown ids,
+   * missing or invalid cwd values, and mismatches reject without writing. An
+   * explicit registry move does not use this path; it adopts the session
+   * directly, because a moved session keeps its original recorded cwd.
    * @param sessionId - The session to record.
    * @returns resolution after durability.
    */
@@ -123,13 +121,15 @@ interface Workspace {
 }
 ```
 
-所有权的真源是记录中有序的 `sessionIds`，绝不从会话 cwd 派生。成员资格将记录的 header cwd 与工作区路径校验；已有候选的完全限定 cwd 在路径解析或目录 stat 时返回 `ENOENT`，仍保留其归属。这会保留目录缺失或符号链接失效时的记账关系，但不会接纳新会话。失败的写入会拒绝（`insertSessionBefore` 的账本错误以 `WorkspaceMoveInvalidError` 拒绝，存储失败以普通错误拒绝）；每次被接受的变更都盖上 `updatedAt` 时间戳，并持久修剪不再通过成员资格检查的候选项。
+所有权的真源是记录中有序的 `sessionIds`，绝不从会话 cwd 派生：头部索引只回答会话是否已知，账户决定成员资格。显式移动到某个项目的会话，即使记录 cwd 仍指向创建时的项目，也保留在该项目账户中；只有头部未知的账户会在读取时过滤、在下一次变更时剪除。`attachSession` 是新会话的校验路径——记录 header cwd 必须解析为工作区路径——而显式移动是接纳“记录目录属于别处”的会话的唯一途径。写入失败会拒绝（`insertSessionBefore` 的账户错误为 `WorkspaceMoveInvalidError`，存储错误为普通错误）；每次接受的变更都会写入 `updatedAt`，并持久剪除不再通过成员资格检查的账户。
 
 ## 注册表：`ctx.workspaceRegistry`
 
 `WorkspaceRegistry`（[签名](#ctxworkspaceregistry--workspaceregistry)）拥有注册与解析。`create(path, title?)` 要求完全限定路径并将其规范化，拒绝不存在的路径（原样传出原始 `ENOENT`）或非目录；当规范路径已被拥有时原样返回既有实体；否则创建一条标题为 `title ?? defaultWorkspaceTitle(path)` 的记录并前插到持久的注册表顺序中（不同规范路径可以共享同一显示标题，没有最终路径段时使用根路径拼写）。`get(id)` 与有序的 `list()` 是同步缓存读取；`resolveByPath(path)` 应用同一套完全限定 realpath 规范但不创建。`delete(id)` 只移除注册记录、顺序条目和会话账本——目录、用户文件、实时会话和已持久化日志一概不动，因此这些会话变为 Ungrouped（[参考](../../packages/workspace/workspace/README.zh.md)）；未知 id 返回 `false`。create 与 delete 会在其两次写入（记录 + 顺序）可能分叉之前先持久写入一个待定变更标记；启动时恰好解决被标记的那次变更——通过删除被标记的表行：这会补完被中断的 delete，并回滚被中断的 create（注册可以重建，因此回滚是安全方向）——而没有标记的顺序/表不一致则作为损坏大声失败。
 
 会话的 cwd 在创建时由创建者赋予，而不是由本注册表赋予——API 网关从所选工作区的 `path` 解析新会话的 cwd（回退到显式或默认 cwd），先创建会话使 cwd 落入其不可变的 [`SessionHeader`](persistence.zh.md#sessionheader--metadata-beside-the-log)，再调用 `attachSession`，后者会把已存储的 header cwd 与工作区路径重新校验一遍。首次成功启动时，注册表仅凭已持久化的 header（`id`、`cwd`、`createdAt`——绝不读事件正文）引导历史：把规范 cwd 有效的会话按目录分组为工作区，最新的排在最前；「已初始化」标记最后写入，因此被中断的引导可以安全续跑。引导只发生这一次：没有 cwd 的历史遗留会话保持 Ungrouped，此后创建的会话只能通过 `attachSession` 加入工作区。
+
+moveSession(sessionId, targetWorkspaceId) 在不触碰日志的前提下移动既有账户：会话未知、目标目录不可用，或任一 workspace/session-activity 提供方报告仍有工作运行时，会在任何写入之前拒绝；否则从当前账户移除，再前插接纳到目标账户。目标写入失败会精确恢复源账户；两次写入之间崩溃留下的是一个有效且未分组的会话，而不是重复账户。projectOf(sessionId) 读取持久表来回答当前拥有该会话的项目，因此需要项目目录的消费方按 projectOf(sessionId) ?? header.cwd 解析（见[工作目录](working-directory.zh.md)）。
 
 ## 默认工作区初始化
 
@@ -738,6 +738,48 @@ pinSession(sessionId: SessionId): Promise<void>
 unpinSession(sessionId: SessionId): Promise<void>
 
 /**
+ * The project directory one session currently belongs to: the stored path of
+ * the Workspace whose account holds it, or `undefined` for an ungrouped
+ * session. Reads the durable table on every call, so an explicit move is
+ * visible immediately and after a restart without a separate cache.
+ * @param sessionId - Session to locate.
+ * @returns the assigned project's canonical directory, when one owns it.
+ */
+projectOf(sessionId: SessionId): string | undefined
+
+/**
+ * Drop every registry reference to a Session whose stored log is being
+ * permanently deleted: the registry-global archive and pin sets, every
+ * Workspace account entry, and the cached header index. The call is
+ * idempotent and performs no session-existence check, so it can complete a
+ * deletion that already removed the log. It never touches the log itself.
+ * Resolution is followed by one `workspace/session-deleted` announcement, so
+ * consumers holding the identity can drop what they own.
+ * @param sessionId - The Session being deleted.
+ * @returns resolution after the durable registry state drops the id.
+ */
+async forgetSession(sessionId: SessionId): Promise<void>
+
+/**
+ * Move one existing session into another Workspace without touching the
+ * session itself. Ownership truth is each record's account: the source
+ * account loses the id before the target account gains it, so a crash
+ * between the two writes leaves a valid Ungrouped session instead of a
+ * duplicate account. The recorded header cwd keeps naming the original
+ * project — that is why the target write is `adoptSession`, not the
+ * validated `attachSession`. A session with running work is refused before
+ * anything is written; moving a session into the Workspace it already
+ * belongs to resolves with `moved: false` and writes nothing.
+ * @param sessionId - The session to move.
+ * @param targetWorkspaceId - The Workspace that should own it.
+ * @returns which accounts changed.
+ * @throws WorkspaceUnknownSessionError when neither live state nor persistence holds the session.
+ * @throws WorkspaceMissingTargetDirectoryError when the target directory is unavailable.
+ * @throws WorkspaceActiveSessionError when a provider reports running work.
+ */
+moveSession(sessionId: SessionId, targetWorkspaceId: WorkspaceId): Promise<MoveSessionResult>
+
+/**
  * Resolve by canonical directory path without creating or mutating a
  * workspace. A missing path rejects during `realpath`; an existing unowned
  * directory returns `undefined`.
@@ -794,6 +836,28 @@ Admit optional follow-up work after durable archival and any stop requests. Disp
  */
 'workspace/session-archived'(request: SessionActivityRequest): Promise<void> | void
 ```
+
+Source: [`packages/workspace/workspace/src/index.ts`](../../packages/workspace/workspace/src/index.ts)
+
+<a id="workspacesession-deleted--parallel"></a>
+
+#### `workspace/session-deleted` — parallel
+
+Announce that a Session's stored log is being removed, after every registry reference to it dropped. Listeners delete whatever else is keyed by the identity; the registry logs a listener failure and the deletion continues, because it has already been accepted.
+
+```ts cordis-catalog
+/**
+ * Announce that a Session's stored log is being removed, after every
+ * registry reference to it dropped. Listeners delete whatever else is
+ * keyed by the identity; the registry logs a listener failure and the
+ * deletion continues, because it has already been accepted.
+ * @param sessionId - Session whose stored log is being removed.
+ * @mode parallel
+ */
+'workspace/session-deleted'(sessionId: SessionId): Promise<void> | void
+```
+
+Types: [SessionId](core.zh.md)
 
 Source: [`packages/workspace/workspace/src/index.ts`](../../packages/workspace/workspace/src/index.ts)
 

@@ -11,8 +11,9 @@
  * "..." menu and hover buttons are the `sidebar.workspaces.session.menu.item`
  * and `sidebar.workspaces.session.row.action` lists rendered through this
  * entry's `renderSlot`; the actions in them, this package's own included,
- * are slot entries with their own behavior, so this component threads no
- * action callbacks and hosts no action surface.
+ * are slot entries with their own behavior. The one action surface this
+ * component hosts is its own selection bar, limited to the batch callbacks it
+ * receives.
  */
 import {
   type ComponentProps, type CSSProperties, type ReactNode, useCallback, useEffect, useMemo, useRef, useState,
@@ -21,10 +22,10 @@ import clsx from 'clsx'
 import { WorkspaceDialogs } from './WorkspaceDialogs.tsx'
 import {
   AnimatedRows, HoverCardGroup, IconArchiveCheckOutlineRegular, IconArchiveOffOutlineRegular, IconArchiveOutlineRegular,
-  IconChevronsUpDownOutlineRegular, IconClockOutlineRegular, IconCloseFillRegular,
+  IconCheckOutlineRegular, IconChevronsUpDownOutlineRegular, IconClockOutlineRegular, IconCloseFillRegular,
   IconFlatListOutlineRegular, IconFolderCloseRegular, IconProjectAddOutlineRegular,
   IconQueueOutlineRegular, IconSearchOutlineRegular, IconSlidersTwoOutlineRegular,
-  IconWorkspaceTreeOutlineRegular, Menu, Tooltip,
+  Button, IconWorkspaceTreeOutlineRegular, Menu, Modal, Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type {
   SessionListState, SessionSearchResultItem,
@@ -39,7 +40,7 @@ import {
   currentRowSessionId, deriveFlat, deriveGroups, deriveSearchResults, orderByRecency, sessionSearchIndex, owningGroupKey,
   owningParentFolder, pinCurrentBlank, reconcileManualOrder, sessionMemberIds, UNGROUPED_KEY,
 } from '../tree.ts'
-import { ProjectRowItem, SearchResultItem, SessionNodeItem } from './Rows.tsx'
+import { ProjectRowItem, SearchResultItem, SessionNodeItem, type SessionRowSelection } from './Rows.tsx'
 import { FLAT_SESSION_ORDER_KEY, type SessionGroupBy } from '../stores.ts'
 import { WorkspacePickFlow } from '../WorkspacePicker.tsx'
 import css from './WorkspaceBrowser.module.css'
@@ -257,7 +258,7 @@ function workspaceGroupHalf(e: { clientY: number; currentTarget: HTMLElement }):
 type SessionTreeProps = Pick<
   WorkspaceBrowserProps,
   'useSessionStatus' | 'startSession' | 'open' | 'renderFactorySlot' | 'useContextMenuOpener' | 'useContextMenu'
-  | 'insertWorkspaceBefore' | 't' | 'usePanelInfo'
+  | 'insertWorkspaceBefore' | 'moveSessionToWorkspace' | 't' | 'usePanelInfo'
   | 'useSessionAccess' | 'useWorkspaceAccess'
 > & PropsRenderSlots<
   | 'sidebar.workspaces.session.row.action'
@@ -296,6 +297,36 @@ type SessionTreeProps = Pick<
   revealSessionId?: SessionId | undefined
   /** Acknowledge that the chosen Session row has been revealed. */
   onSessionRevealed: (sessionId: SessionId) => void
+  /** Selection mode: the checked set and the row toggle; absent while rows open on click. */
+  selection?: SessionSelectionMode | undefined
+}
+
+/** Selection mode shared by the tree and flat bodies. */
+interface SessionSelectionMode {
+  readonly checked: ReadonlySet<SessionId>
+  readonly toggle: (sessionId: SessionId) => void
+}
+
+/**
+ * One row's selection share. Archived rows stay unselectable: a batch archive
+ * cannot apply to them and a batch delete is row-scoped work.
+ * @param mode - the active selection mode, if any.
+ * @param node - the row being rendered.
+ * @param t - locale seat for the checkbox's accessible name.
+ * @returns the row selection share, or undefined outside selection mode.
+ */
+function rowSelectionFor(
+  mode: SessionSelectionMode | undefined,
+  node: SessionNode,
+  t: WorkspaceBrowserProps['t'],
+): SessionRowSelection | undefined {
+  if (mode === undefined || node.archived) return undefined
+  const title = node.blank ? t('session.new') : (node.title || t('session.untitled'))
+  return {
+    checked: mode.checked.has(node.id),
+    onToggle: () => { mode.toggle(node.id) },
+    label: t('selection.row', { title }),
+  }
 }
 
 /** The list-empty placeholder — a glyph over the text; the archived-only view names its filter and offers the way back. */
@@ -355,10 +386,10 @@ function SessionTree({
   workspaceReady, animationResetKey, usePanelInfo, useSessionAccess, useWorkspaceAccess,
   onSessionRenameRequest,
   renderSlot, renderFactorySlot, useContextMenuOpener, useContextMenu,
-  insertWorkspaceBefore,
+  insertWorkspaceBefore, moveSessionToWorkspace,
   nestWorkspaces, groupExpansion, setGroupExpanded,
   setSessionOrder, home, t,
-  revealSessionId, onSessionRevealed, shortcuts,
+  revealSessionId, onSessionRevealed, shortcuts, selection,
 }: SessionTreeProps) {
   const panelActive = usePanelInfo(info => info.activePanelId !== null)
   const statuses = useSessionStatus(s => s)
@@ -378,6 +409,8 @@ function SessionTree({
   const sessionDropCommitted = useRef(false)
   const [workspaceDrag, setWorkspaceDrag] = useState<WorkspaceDragState | null>(null)
   const workspaceDropCommitted = useRef(false)
+  // Group a foreign session drag is hovering; the drop moves the Session there.
+  const [sessionDropGroup, setSessionDropGroup] = useState<string | null>(null)
   const nativeDragActive = drag !== null || workspaceDrag !== null
   useNativeDragAcceptance(nativeDragActive)
   const currentGroup = current === undefined || !workspaceReady
@@ -544,6 +577,16 @@ function SessionTree({
       : (half: 'before' | 'after') => {
         commitWorkspaceDrag(workspaceDrag, { id: workspaceId, half })
       }
+    // A Session dragged out of another project can be dropped on this whole
+    // section (header, descendants, or rows): the drop moves it here.
+    const foreignSessionDrag = workspaceId !== undefined && drag !== null && drag.accountKey !== group.key
+    const commitSessionMove = (): void => {
+      if (sessionDropCommitted.current || drag === null || workspaceId === undefined) return
+      sessionDropCommitted.current = true
+      setDrag(null)
+      setSessionDropGroup(null)
+      void moveSessionToWorkspace(drag.sessionId, workspaceId)
+    }
     return (
     // Group section: header, descendant Workspaces, and own Session rows. The
     // inter-group breathing room is the section's own margin
@@ -555,10 +598,10 @@ function SessionTree({
           css.groupSection,
           workspaceMarker === 'before' && css.workspaceDropBefore,
           workspaceMarker === 'after' && css.workspaceDropAfter,
+          sessionDropGroup === group.key && css.groupDropInto,
         )}
-        onDragOver={workspaceDrag === null
-          ? undefined
-          : (e) => {
+        onDragOver={(e) => {
+          if (workspaceDrag !== null) {
             e.preventDefault()
             if (hoverWorkspace === undefined && parents.get(group.key) !== undefined) return
             e.stopPropagation()
@@ -569,10 +612,22 @@ function SessionTree({
               e.dataTransfer.dropEffect = 'move'
               hoverWorkspace(workspaceGroupHalf(e))
             }
-          }}
-        onDrop={workspaceDrag === null
-          ? undefined
-          : (e) => {
+            return
+          }
+          if (!foreignSessionDrag) return
+          e.preventDefault()
+          e.stopPropagation()
+          e.dataTransfer.dropEffect = 'move'
+          if (sessionDropGroup !== group.key) setSessionDropGroup(group.key)
+        }}
+        onDragLeave={(e) => {
+          if (sessionDropGroup !== group.key) return
+          const next = e.relatedTarget
+          if (next instanceof Node && e.currentTarget.contains(next)) return
+          setSessionDropGroup(null)
+        }}
+        onDrop={(e) => {
+          if (workspaceDrag !== null) {
             e.preventDefault()
             if (dropWorkspace === undefined && parents.get(group.key) !== undefined) return
             e.stopPropagation()
@@ -582,7 +637,13 @@ function SessionTree({
             } else {
               dropWorkspace(workspaceGroupHalf(e))
             }
-          }}
+            return
+          }
+          if (!foreignSessionDrag) return
+          e.preventDefault()
+          e.stopPropagation()
+          commitSessionMove()
+        }}
       >
         <GroupProjectRow
           newShortcut={shortcuts.find(row => row.id === 'session.new')}
@@ -613,6 +674,7 @@ function SessionTree({
           const dragProps = {
             start: () => {
               sessionDropCommitted.current = false
+              setSessionDropGroup(null)
               setDrag({ accountKey: group.key, sessionId: node.id, pinned: node.pinned, over: null })
             },
             active: compatibleTarget,
@@ -631,6 +693,7 @@ function SessionTree({
             end: (claimed: boolean) => {
               if (!claimed && drag?.over !== null && drag?.over !== undefined) commitSessionDrag(drag, drag.over)
               else setDrag(null)
+              setSessionDropGroup(null)
               sessionDropCommitted.current = false
             },
           }
@@ -649,6 +712,7 @@ function SessionTree({
               drag={dragProps}
               home={home}
               useSessionAccess={useSessionAccess}
+              selection={rowSelectionFor(selection, node, t)}
               t={t}
             />
           )
@@ -706,6 +770,7 @@ function FlatList({
   list, sessionIds, rowState, onLeaveArchivedOnly, useSessionStatus, useSessionAccess, open, onSessionRenameRequest,
   usePanelInfo, setSessionOrder, workspaceReady, animationResetKey,
   revealSessionId, onSessionRevealed, renderSlot, renderFactorySlot, useContextMenuOpener, useContextMenu, home, t,
+  selection,
 }: Pick<
   SessionTreeProps,
   | 'useSessionStatus'
@@ -723,6 +788,7 @@ function FlatList({
   | 'rowState'
   | 'onLeaveArchivedOnly'
   | 'home'
+  | 'selection'
   | 't'
 > & {
   list: SessionListState
@@ -801,6 +867,7 @@ function FlatList({
                 },
               }}
               home={home}
+              selection={rowSelectionFor(selection, node, t)}
               t={t}
             />
           )
@@ -831,6 +898,7 @@ function SearchResults({
   resultLimit,
   usePanelInfo,
   useSessionAccess,
+  scope,
   t,
 }: Pick<WorkspaceBrowserProps, 'useSessions' | 'useSessionStatus' | 'open' | 't' | 'usePanelInfo' | 'useSessionAccess'> & {
   workspaces: readonly WorkspaceView[]
@@ -842,6 +910,8 @@ function SearchResults({
   query: string
   remote: RemoteSearchState
   resultLimit: number
+  /** Restrict local metadata matches to one Session; absent searches every Session. */
+  scope?: SessionId | undefined
 }) {
   const panelActive = usePanelInfo(info => info.activePanelId !== null)
   const list = useSessions(s => s)
@@ -852,14 +922,15 @@ function SearchResults({
   // The Session list republishes while replies run; each republish updates the
   // previous index so unchanged titles, labels, and ids keep their preparation.
   const [built, setBuilt] = useState(() => ({
-    list, workspaces, archivedSessionIds, archivedFilter,
-    index: sessionSearchIndex(list, workspaces, archivedSessionIds, archivedFilter),
+    list, workspaces, archivedSessionIds, archivedFilter, scope,
+    index: sessionSearchIndex(list, workspaces, archivedSessionIds, archivedFilter, undefined, scope),
   }))
   let index = built.index
   if (built.list !== list || built.workspaces !== workspaces
-    || built.archivedSessionIds !== archivedSessionIds || built.archivedFilter !== archivedFilter) {
-    index = sessionSearchIndex(list, workspaces, archivedSessionIds, archivedFilter, built.index)
-    setBuilt({ list, workspaces, archivedSessionIds, archivedFilter, index })
+    || built.archivedSessionIds !== archivedSessionIds || built.archivedFilter !== archivedFilter
+    || built.scope !== scope) {
+    index = sessionSearchIndex(list, workspaces, archivedSessionIds, archivedFilter, built.index, scope)
+    setBuilt({ list, workspaces, archivedSessionIds, archivedFilter, scope, index })
   }
   const results = useMemo(
     () => deriveSearchResults(
@@ -948,6 +1019,9 @@ export function WorkspaceBrowser({
   renameWorkspace, useWorkspaceActionRequest, settleWorkspaceAction,
   deleteWorkspace,
   insertWorkspaceBefore,
+  moveSessionToWorkspace,
+  archiveSessions,
+  deleteSessions,
   unarchiveSession,
   createWorkspace,
   searchSessions,
@@ -956,7 +1030,10 @@ export function WorkspaceBrowser({
   useHostInfo,
   useShortcuts,
   useWorkspaceShortcuts,
+  useSearchScope,
+  clearSearchScope,
   requestSearch,
+  requestSessionMove,
   requestAddWorkspace,
   closeAddWorkspace,
   setDirectoryBusy,
@@ -965,6 +1042,7 @@ export function WorkspaceBrowser({
 }: WorkspaceBrowserProps) {
   const home = useHostInfo(info => info.home)
   const shortcuts = useShortcuts(rows => rows)
+  const searchScope = useSearchScope(scope => scope)
   const searchShortcut = shortcuts.find(row => row.id === 'session.search')
   const addShortcut = shortcuts.find(row => row.id === 'workspace.add')
   const shortcutState = useWorkspaceShortcuts(state => state)
@@ -1125,9 +1203,59 @@ export function WorkspaceBrowser({
   const changeSearchExpanded = useCallback((expanded: boolean): void => {
     setSearchSpacingMotionEnabled(wide)
     setSearchExpanded(expanded)
-  }, [wide])
+    // Collapsing the field ends whatever Session it was confined to.
+    if (!expanded) clearSearchScope()
+  }, [wide, clearSearchScope])
   const [revealSessionId, setRevealSessionId] = useState<SessionId | undefined>(undefined)
+  // Selection mode over the visible rows; it ends on every committed batch so
+  // the bar cannot act on rows the user stopped looking at.
+  const [selecting, setSelecting] = useState(false)
+  const [checkedSessions, setCheckedSessions] = useState<ReadonlySet<SessionId>>(() => new Set())
+  const [confirmingBatchDelete, setConfirmingBatchDelete] = useState(false)
+  const endSelection = useCallback((): void => {
+    setSelecting(false)
+    setCheckedSessions(new Set())
+    setConfirmingBatchDelete(false)
+  }, [])
+  const toggleSelecting = (): void => {
+    if (selecting) endSelection()
+    else {
+      setCheckedSessions(new Set())
+      setSelecting(true)
+    }
+  }
+  const toggleChecked = useCallback((sessionId: SessionId): void => {
+    setCheckedSessions((current) => {
+      const next = new Set(current)
+      if (next.has(sessionId)) next.delete(sessionId)
+      else next.add(sessionId)
+      return next
+    })
+  }, [])
+  const selectionMode: SessionSelectionMode | undefined = selecting
+    ? { checked: checkedSessions, toggle: toggleChecked }
+    : undefined
+  const checkedIds = useMemo(() => [...checkedSessions], [checkedSessions])
+  const runBatchArchive = (): void => {
+    const ids = checkedIds
+    endSelection()
+    void archiveSessions(ids)
+  }
+  const runBatchDelete = useCallback((): void => {
+    const ids = checkedIds
+    endSelection()
+    void deleteSessions(ids)
+  }, [checkedIds, deleteSessions, endSelection])
+  const closeBatchDelete = useCallback((): void => {
+    setConfirmingBatchDelete(false)
+  }, [])
+  const requestBatchMove = (): void => {
+    const ids = checkedIds
+    endSelection()
+    requestSessionMove({ sessionIds: ids })
+  }
   const normalizedQuery = sanitizeSearchQuery(query).trim()
+  const scopedSessionId = searchScope?.sessionId
   const [remoteSearch, setRemoteSearch] = useState<RemoteSearchState>({
     query: '',
     status: 'idle',
@@ -1220,7 +1348,10 @@ export function WorkspaceBrowser({
       hasMore: false,
     })
     const timer = window.setTimeout(() => {
-      searchSessions(normalizedQuery, controller.signal).then((result) => {
+      const request = scopedSessionId === undefined
+        ? searchSessions(normalizedQuery, controller.signal)
+        : searchSessions(normalizedQuery, controller.signal, scopedSessionId)
+      request.then((result) => {
         if (controller.signal.aborted) return
         setRemoteSearch({
           query: normalizedQuery,
@@ -1242,7 +1373,7 @@ export function WorkspaceBrowser({
       window.clearTimeout(timer)
       controller.abort()
     }
-  }, [normalizedQuery, searchSessions])
+  }, [normalizedQuery, scopedSessionId, searchSessions])
 
   // The search results' restore button; the row actions own the rest of the
   // Session verbs as slot entries.
@@ -1330,6 +1461,19 @@ export function WorkspaceBrowser({
         )}
         <div className={clsx(css.headerActions, wide && searchExpanded && css.headerActionsHidden)}>
           {wide && (
+            <Tooltip label={t('selection.start')} side="bottom" delayMs={500} portal>
+              <button
+                type="button"
+                className={clsx(css.iconButton, selecting && css.iconButtonActive)}
+                aria-label={t('selection.start')}
+                aria-pressed={selecting}
+                onClick={toggleSelecting}
+              >
+                <IconCheckOutlineRegular size={16} />
+              </button>
+            </Tooltip>
+          )}
+          {wide && (
             <ViewOptionsMenu
               groupBy={groupBy}
               orderBy={orderBy}
@@ -1377,6 +1521,23 @@ export function WorkspaceBrowser({
         />
       </div>
 
+      {wide && searchScope !== null && (
+        <div className={css.searchScope} role="status">
+          <span className={css.searchScopeLabel}>{t('search.scope', { title: searchScope.title })}</span>
+          <button
+            type="button"
+            className={css.searchScopeClear}
+            aria-label={t('search.scopeClear')}
+            onClick={() => {
+              setQuery('')
+              changeSearchExpanded(false)
+            }}
+          >
+            <IconCloseFillRegular size={12} />
+          </button>
+        </div>
+      )}
+
       {/* The collapsed rail keeps search as its own 36px control. */}
       {!wide && <div className={css.search}>
         <Tooltip label={t('search')} shortcutKeys={searchShortcut?.keys} portal>
@@ -1412,6 +1573,7 @@ export function WorkspaceBrowser({
               query={normalizedQuery}
               remote={remoteSearch}
               resultLimit={searchResultLimit}
+              scope={scopedSessionId}
               t={t}
             />
           )
@@ -1435,6 +1597,7 @@ export function WorkspaceBrowser({
                 setSessionOrder={saveSessionOrder}
                 revealSessionId={revealSessionId}
                 onSessionRevealed={acknowledgeSessionReveal}
+                selection={selectionMode}
                 home={home}
                 t={t}
               />
@@ -1464,13 +1627,70 @@ export function WorkspaceBrowser({
                 startSession={startSession}
                 open={guardedOpen}
                 insertWorkspaceBefore={insertWorkspaceBefore}
+                moveSessionToWorkspace={moveSessionToWorkspace}
                 revealSessionId={revealSessionId}
                 onSessionRevealed={acknowledgeSessionReveal}
+                selection={selectionMode}
                 home={home}
                 t={t}
               />
             ))}
       </div>
+
+      {selecting && wide && normalizedQuery === '' && (
+        <div className={css.selectionBar} role="toolbar" aria-label={t('selection.toolbar')}>
+          <span className={css.selectionCount}>{t('selection.count', { n: checkedSessions.size })}</span>
+          <div className={css.selectionActions}>
+            <button
+              type="button"
+              className={css.selectionAction}
+              disabled={checkedSessions.size === 0}
+              onClick={runBatchArchive}
+            >
+              {t('selection.archive')}
+            </button>
+            <button
+              type="button"
+              className={css.selectionAction}
+              disabled={checkedSessions.size === 0}
+              onClick={requestBatchMove}
+            >
+              {t('selection.move')}
+            </button>
+            <button
+              type="button"
+              className={clsx(css.selectionAction, css.selectionDanger)}
+              disabled={checkedSessions.size === 0}
+              onClick={() => { setConfirmingBatchDelete(true) }}
+            >
+              {t('selection.delete')}
+            </button>
+            <button type="button" className={css.selectionAction} onClick={endSelection}>
+              {t('selection.cancel')}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {confirmingBatchDelete && (
+        <Modal
+          open
+          onClose={closeBatchDelete}
+          closeLabel={t('close')}
+          title={t('selection.deleteTitle')}
+          description={t('selection.deleteDesc', { n: checkedSessions.size })}
+          footer={(
+            <>
+              <Button variant="outline" onClick={closeBatchDelete}>{t('cancel')}</Button>
+              <Button variant="outline" className={css.deleteAction} onClick={runBatchDelete}>
+                {t('deleteSession.confirm')}
+              </Button>
+            </>
+          )}
+        >
+          <div className={css.deleteStatus} role="note">{t('deleteSession.warning')}</div>
+        </Modal>
+      )}
 
       {workspaceActionRequest !== null && <WorkspaceDialogs key={`${workspaceActionRequest.action}/${workspaceActionRequest.workspaceId}`}
         request={workspaceActionRequest} workspaces={workspaces} renameWorkspace={renameWorkspace} deleteWorkspace={deleteWorkspace}

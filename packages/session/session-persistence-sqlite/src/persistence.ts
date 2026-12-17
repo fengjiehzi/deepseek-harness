@@ -10,7 +10,8 @@ import { HarnessError } from '@deepseek-ai/dsh-llm'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
 import { SessionPersistence, SessionAlreadyExistsError, SessionPersistenceNotFoundError, materializeCreateHeader } from '@deepseek-ai/dsh-session-persistence'
 import type { SessionAccess, SessionPersistenceCreateOptions, SessionPersistenceOpenOptions,
-  SessionPersistenceStatOptions, SessionPersistenceListOptions, SessionPersistenceSnapshot } from '@deepseek-ai/dsh-session-persistence'
+  SessionPersistenceStatOptions, SessionPersistenceListOptions, SessionPersistenceSnapshot,
+  SessionPersistenceDeleteOptions } from '@deepseek-ai/dsh-session-persistence'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionHeader } from '@deepseek-ai/dsh-session'
 import { publishNewFileWin32, ensureDurableDirectoryWin32 } from './win32.ts'
@@ -247,6 +248,7 @@ export class SqliteSessionPersistence extends SessionPersistence {
   async flush(): Promise<void> { await this.sqlite.flush() }
 
   /**
+  /**
    * Reclaim unused SQLite pages and truncate the WAL on an isolated worker connection.
    *
    * Explicit temporary design decision: kept internal to the SQLite provider rather than on `SessionPersistence`
@@ -255,4 +257,51 @@ export class SqliteSessionPersistence extends SessionPersistence {
    * @internal
    */
   compactStorage(): Promise<SessionStorageCompaction> { return this.sqlite.compactStorage() }
+
+  /**
+   * Permanently remove one Session's stored artifacts.
+   *
+   * A Session routed to SQLite loses its Session row, every Segment no other
+   * Session can reach, and its routing record while the write lease is held, so
+   * another process cannot reopen it mid-deletion. Segments inherited by a fork
+   * stay, because that fork still reads them. A Session that exists only as a
+   * legacy JSONL artifact is deleted through the JSONL backend. Deletion is
+   * idempotent, so a retried deletion converges.
+   * @param id - stored Session to remove.
+   * @param options - optional cancellation honored before the first removal.
+   * @returns resolution once no artifact for the id remains.
+   * @throws `SessionAlreadyOwnedError` when an open handle in this process still
+   *   reads or writes the Session, or another process holds its write lease.
+   */
+  async delete(id: SessionId, options?: SessionPersistenceDeleteOptions): Promise<void> {
+    const signal = options?.signal
+    signal?.throwIfAborted()
+    await this.start()
+    await this.sqlite.assertRoutingDatabase()
+    let routed = false
+    try {
+      this.readMarker(await readFile(this.markerPath(id), 'utf8'), this.markerPath(id), id)
+      routed = true
+    } catch (error: unknown) { if (!isAbsent(error)) throw error }
+    if (!routed) {
+      await this.jsonl.delete(id, options)
+      return
+    }
+    const snapshot = await this.sqlite.stat(id, signal)
+    if (snapshot === undefined) {
+      // An interrupted earlier deletion left only the routing record behind.
+      await rm(this.markerPath(id), { force: true })
+      this.publishedRoutes.delete(id)
+      return
+    }
+    const lease = await SessionWriteLease.acquire(sessionDir(this.rootPath, snapshot.header.cwd, id), id)
+    try {
+      await this.sqlite.delete(id, signal)
+      await rm(this.markerPath(id), { force: true })
+      this.publishedRoutes.delete(id)
+      await this.syncDirectory()
+    } finally {
+      await lease.release()
+    }
+  }
 }

@@ -203,6 +203,32 @@ describe('shared Schedule management', () => {
     expect(await service.catalog()).toEqual([])
   })
 
+  it('drops every task targeting a deleted Session, including paused rows', async () => {
+    const { ctx, service } = await setup()
+    const deletedId = brandString<SessionId>('deleted-session')
+    const keptId = brandString<SessionId>('kept-session')
+    const armed = await service.create({
+      prompt: 'armed', title: 'Armed',
+      timing: { kind: 'after', after_seconds: 60 }, target: { kind: 'session', sessionId: deletedId },
+    }, deletedId)
+    const paused = await service.create({
+      prompt: 'paused', title: 'Paused',
+      timing: { kind: 'after', after_seconds: 120 }, target: { kind: 'session', sessionId: deletedId },
+    }, deletedId)
+    const kept = await service.create({
+      prompt: 'kept', title: 'Kept',
+      timing: { kind: 'after', after_seconds: 180 }, target: { kind: 'session', sessionId: keptId },
+    }, keptId)
+    await service.edit({ id: paused.id, action: 'update', patch: { active: false } })
+    expect((await service.catalog()).map(task => task.id).sort()).toEqual([armed.id, paused.id, kept.id].sort())
+
+    // The deletion announcement is the only signal: a paused row never counted
+    // as activity, so the stop path would have left it behind.
+    await ctx.parallel('workspace/session-deleted', deletedId)
+
+    expect((await service.catalog()).map(task => task.id)).toEqual([kept.id])
+  })
+
   it('announces a stop failure so observers read the catalog again', async () => {
     const pool = new MemoryMediaPool()
     let batches = 0

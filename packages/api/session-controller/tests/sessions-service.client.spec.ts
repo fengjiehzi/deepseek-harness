@@ -1217,3 +1217,38 @@ describe('coverage tails (branch duals)', () => {
     expect(b.svc.binding(sid('s1'))).toBe(reference.binding)
   })
 })
+
+describe('session deletion undo', () => {
+  it('drops the row on delete and returns it when the Host restores inside the window', async ({ bench }) => {
+    const b = bench()
+    await feedList(b, [{ id: 'gone', cwd: '/work' }])
+    b.mock.remote.session.delete.mockResolvedValue(ok({ deleted: true }))
+    b.mock.remote.session.restore.mockResolvedValue(ok({ restored: true }))
+
+    await b.svc.delete(sid('gone'))
+    expect(b.svc.list.getSnapshot().ids).toEqual([])
+
+    // The Host kept the log, so its next list still names the row.
+    await expect(b.svc.restore(sid('gone'))).resolves.toBe(true)
+    await Promise.resolve()
+
+    expect(b.mock.remote.session.restore).toHaveBeenCalledExactlyOnceWith({ sessionId: 'gone' })
+    expect(b.svc.list.getSnapshot().ids).toEqual([sid('gone')])
+  })
+
+  it('reports a closed window without refreshing the list', async ({ bench }) => {
+    const b = bench()
+    await feedList(b, [{ id: 'gone' }])
+    b.mock.remote.session.restore.mockResolvedValue(ok({ restored: false }))
+
+    await expect(b.svc.restore(sid('gone'))).resolves.toBe(false)
+    expect(b.mock.log.requests('session/list')).toHaveLength(1)
+  })
+
+  it('surfaces a Host refusal as a delete error', async ({ bench }) => {
+    const b = bench()
+    b.mock.remote.session.restore.mockResolvedValue(err(new RemoteError('gateway/internal', 'restore failed', {})))
+
+    await expect(b.svc.restore(sid('gone'))).rejects.toThrow('session delete failed: gateway/internal: restore failed')
+  })
+})

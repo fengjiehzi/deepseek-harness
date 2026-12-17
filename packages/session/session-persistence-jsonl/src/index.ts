@@ -23,11 +23,12 @@ import pLimit, { type LimitFunction } from 'p-limit'
 import {
   SessionPersistence, SessionFormatUnsupportedError,
   SessionPersistenceCorruptionError,
-  SessionAlreadyExistsError, SessionPersistenceNotFoundError,
+  SessionAlreadyExistsError, SessionAlreadyOwnedError, SessionPersistenceNotFoundError,
   assertStoredId, materializeCreateHeader, sessionFormatVersionRefusal, validateStoredEvents,
   type SessionAccess, type SessionHandle,
   type SessionHandleReadResult,
   type SessionLocation, type SessionPersistenceCreateOptions,
+  type SessionPersistenceDeleteOptions,
   type SessionPersistenceListOptions, type SessionPersistenceOpenOptions,
   type SessionPersistenceSnapshot, type SessionPersistenceStatOptions,
   type SessionPersistenceRevision as PersistenceRevision,
@@ -664,6 +665,57 @@ export class JsonlSessionPersistence extends SessionPersistence {
     }
     signal?.throwIfAborted()
     return snapshots
+  }
+
+  /**
+   * Permanently remove one stored session's directory in every project it
+   * appears under. Each directory is verified through its selected
+   * generation's header before removal, and its write lease is taken first so
+   * a concurrent writer (in this process or another) blocks deletion instead
+   * of losing data. Absent sessions resolve without work.
+   * @param id - the stored session to remove.
+   * @param options - optional cancellation, honored before the first removal.
+   * @returns resolution once no verified artifact for the id remains.
+   * @throws {SessionAlreadyOwnedError} while this or another process writes the session.
+   * @throws {SessionPersistenceCorruptionError} when a candidate artifact's header cannot be verified.
+   */
+  async delete(id: SessionId, options?: SessionPersistenceDeleteOptions): Promise<void> {
+    const signal = options?.signal
+    signal?.throwIfAborted()
+    if (this.tracker.hasWriter(id)) throw new SessionAlreadyOwnedError(id)
+    await this.ensureRootEncoding()
+    signal?.throwIfAborted()
+    const directories: string[] = []
+    for (const project of await this.listProjectDirs(signal)) {
+      signal?.throwIfAborted()
+      const dir = join(project, encodeSegment(id))
+      const selected = await this.resolveGenerationInDirectory(dir, signal)
+      if (selected === undefined) continue
+      const metadata = await this.readGenerationHeader(selected, id, signal)
+      if (metadata === undefined) {
+        throw new SessionPersistenceCorruptionError(
+          `session "${id}": the log header in "${selected.sourcePath}" is unreadable, so deletion cannot verify the artifact`,
+          { cause: new Error('malformed Session header') },
+        )
+      }
+      directories.push(dir)
+    }
+    // Abort an in-flight historical preparation before removing its source;
+    // awaited reads already hold their own detached copy.
+    this.migrationPreparations.get(id)?.controller.abort(
+      new Error(`session "${id}" is being deleted`),
+    )
+    for (const dir of directories) {
+      signal?.throwIfAborted()
+      const lease = await SessionWriteLease.acquire(dir, id)
+      try {
+        await rm(dir, { recursive: true, force: true })
+      } finally {
+        await lease.release()
+      }
+    }
+    this.coldLogMemo.delete(id)
+    signal?.throwIfAborted()
   }
 
   // --- handle-facing storage internals (package-private via the handle class below) ---

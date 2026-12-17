@@ -17,6 +17,9 @@ import type {} from '@deepseek-ai/dsh-subprocess'
 import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import type { FsTarget } from '@deepseek-ai/dsh-fs'
+// Type-only: the optional `workspaceRegistry` Context merge; read through
+// `ctx.get`, so a composition without Workspaces keeps the header root.
+import type {} from '@deepseek-ai/dsh-workspace'
 import { GitRunner } from './git.ts'
 import { TurnRecorder } from './recorder.ts'
 import type { WorkspaceChanges } from './types.ts'
@@ -57,10 +60,13 @@ export const Config: z<Config> = z.object({
   diffTimeoutMs: z.number().default(100),
 })
 
-/** The original directory of a summarized Session: a top-level Session with a recorded directory. */
-function eligible(session: Session): string | undefined {
+/** The project a summarized Session's changes belong to: its owning Workspace, else the recorded directory. */
+function eligible(ctx: Context, session: Session): string | undefined {
   const { cwd, origin, delegationDepth } = session.header
-  return origin === 'subagent' || (delegationDepth ?? 0) > 0 ? undefined : cwd
+  if (origin === 'subagent' || (delegationDepth ?? 0) > 0) return undefined
+  // The recorded header keeps the original project; an explicit move makes the
+  // owning Workspace the project this Session's changes belong to.
+  return ctx.get('workspaceRegistry')?.projectOf(session.id) ?? cwd
 }
 
 /**
@@ -139,7 +145,7 @@ export function apply(ctx: Context, config: Config): void {
         git: gitRunner(), tempRoot: tmpdir(), maxFiles: config.maxFiles,
         maxFileBytes: config.maxFileBytes, diffTimeoutMs: config.diffTimeoutMs,
         warn: (message) => { ctx.logger.warn(message) },
-      })
+      }, original)
       recorders.set(session, recorder)
       byId.set(session.id, recorder)
     }
@@ -147,8 +153,16 @@ export function apply(ctx: Context, config: Config): void {
   }
   ctx.on('session/event', (session, event) => {
     if (event.type === 'turn/start') {
-      const original = eligible(session)
-      if (original !== undefined) recorderFor(session, original).start(event.data.turn)
+      const cwd = eligible(ctx, session)
+      if (cwd === undefined) return
+      const existing = recorders.get(session)
+      if (existing !== undefined && existing.root !== cwd) {
+        // A moved Session records its later turns against the target project.
+        recorders.delete(session)
+        byId.delete(session.id)
+        void existing.dispose()
+      }
+      recorderFor(session, cwd).start(event.data.turn)
       return
     }
     if (event.type === 'workspace-root/change') recorders.get(session)?.moveTo(event.data.cwd)

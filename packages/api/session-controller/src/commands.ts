@@ -20,11 +20,18 @@ import {
 import type { MessageId, MessageSource } from '@deepseek-ai/dsh-llm'
 import { SessionLogOffset, SessionSeq } from '@deepseek-ai/dsh-session'
 import type { Session, SessionEvent, SessionHeader, SessionId, UserMessage } from '@deepseek-ai/dsh-session'
+import type {} from '@deepseek-ai/dsh-session-projection-cache'
 import { SessionQueryError, type SessionObservation } from '@deepseek-ai/dsh-session-query'
 import { SessionTitleInvalidError } from '@deepseek-ai/dsh-session-title'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
 import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
+import {
+  WorkspaceActiveSessionError,
+  WorkspaceMissingTargetDirectoryError,
+  WorkspaceUnknownSessionError,
+} from '@deepseek-ai/dsh-workspace'
 import type { Workspace } from '@deepseek-ai/dsh-workspace'
+import type {} from '@deepseek-ai/dsh-working-directory'
 import {
   ApiSessionAgentController,
   ApiSessionCwdConflict,
@@ -34,6 +41,7 @@ import {
   hasApiSessionSubagentOwner,
   type ApiSessionCreated,
 } from './agent.ts'
+import { PendingSessionDeletes } from './pending-deletes.ts'
 import type {
   SessionAttachmentRequest,
   SessionAttachmentValue,
@@ -41,12 +49,18 @@ import type {
   SessionCancelValue,
   SessionCreateRequest,
   SessionCreateValue,
+  SessionDeleteRequest,
+  SessionDeleteValue,
   SessionForkRequest,
   SessionForkValue,
+  SessionMoveRequest,
+  SessionMoveValue,
   SessionPromptRequest,
   SessionPromptValue,
   SessionRenameRequest,
   SessionRenameValue,
+  SessionRestoreRequest,
+  SessionRestoreValue,
   SessionSelectModelRequest,
   SessionSelectModelValue,
   SessionUpdateQueueRequest,
@@ -94,6 +108,9 @@ export class SessionCommandController {
 
   private continuation!: ProjectionHandle<ContinuationState>
 
+  /** Deletes awaiting their irreversible removal at the end of the undo window. */
+  private readonly pendingDeletes: PendingSessionDeletes
+
   /** Register complete-history empty-prompt eligibility. @returns when command admission is ready. */
   async initialize(): Promise<void> {
     this.continuation = await this.ctx.sessionProjections.register(continuationProjectionDefinition)
@@ -103,12 +120,24 @@ export class SessionCommandController {
    * @param ctx - Host context carrying Agent, model, attachment, title, and Workspace services.
    * @param agents - sole owner of create, resume, and Agent composition.
    * @param defaultCwd - project directory used when create names neither a Workspace nor a cwd.
+   * @param deleteUndoWindowMs - milliseconds a deleted Session stays restorable; zero removes it at once.
    */
   constructor(
     private readonly ctx: Context,
     private readonly agents: ApiSessionAgentController,
     private readonly defaultCwd: string,
-  ) {}
+    deleteUndoWindowMs = 0,
+  ) {
+    this.pendingDeletes = new PendingSessionDeletes(
+      deleteUndoWindowMs,
+      sessionId => this.purgeDeletedSession(sessionId),
+      (sessionId, error: unknown) => {
+        this.ctx.logger.warn(
+          `session-controller: deleting the stored log of "${sessionId}" failed: ${String(error)}`,
+        )
+      },
+    )
+  }
 
   /**
    * Create one ordinary Session for a new conversation, reusing the named
@@ -220,6 +249,218 @@ export class SessionCommandController {
   }
 
   /**
+   * Move one existing Session into another Workspace, keeping the Session, its
+   * identity, and its history. The effective working directory is committed to
+   * the target project before the account move, so continuing the conversation
+   * operates there; a refused account move restores the previous directory.
+   * The stored header keeps the directory recorded at creation.
+   * @param request - Session identity and target Workspace.
+   * @returns the target Workspace and whether ownership changed.
+   */
+  async moveToWorkspace(request: SessionMoveRequest): Promise<SessionMoveValue> {
+    const agent = await this.resolveAgent(request.sessionId)
+    const target = this.ctx.workspaceRegistry.get(request.workspaceId)
+    if (target === undefined) {
+      throw new RemoteError('workspace/not-found', `workspace "${request.workspaceId}" not found`, {
+        workspaceId: request.workspaceId,
+      })
+    }
+    if (await target.status() !== 'ok') {
+      throw new RemoteError(
+        'workspace/missing-directory',
+        `cannot move session "${request.sessionId}" to workspace "${target.id}": `
+        + `its directory "${target.path}" is unavailable`,
+        { workspaceId: target.id, path: target.path },
+      )
+    }
+    const working = this.ctx.get('workingDirectory')
+    if (working === undefined) {
+      throw new RemoteError(
+        'gateway/internal',
+        'moving a session is unavailable: this deployment mounts no working-directory service',
+        {},
+      )
+    }
+    const previous = working.get(agent.session)
+    if (previous !== target.path) await working.set(agent, target.path)
+    let moved: boolean
+    try {
+      ({ moved } = await this.ctx.workspaceRegistry.moveSession(request.sessionId, target.id))
+    } catch (error) {
+      if (previous !== working.get(agent.session)) {
+        try {
+          await working.set(agent, previous)
+        } catch (restoreError) {
+          this.ctx.logger.warn(
+            `session-controller: reverting the working directory of "${request.sessionId}" `
+            + `after a refused move failed: ${String(restoreError)}`,
+          )
+        }
+      }
+      this.rejectMove(error, request)
+    }
+    return { workspaceId: target.id, moved }
+  }
+
+  /**
+   * Map one refused move onto its stable Remote failure.
+   * @param error - rejection from the workspace registry.
+   * @param request - the refused request, for error details.
+   * @returns never; the mapped failure is thrown.
+   */
+  private rejectMove(error: unknown, request: SessionMoveRequest): never {
+    if (remoteErrorOf(error) !== undefined) throw error
+    if (error instanceof WorkspaceUnknownSessionError) {
+      throw new RemoteError('session/not-found', error.message, { sessionId: request.sessionId }, { cause: error })
+    }
+    if (error instanceof WorkspaceActiveSessionError) {
+      throw new RemoteError(
+        'workspace/session-active',
+        error.message,
+        { sessionId: request.sessionId, activity: error.activity },
+        { cause: error },
+      )
+    }
+    if (error instanceof WorkspaceMissingTargetDirectoryError) {
+      throw new RemoteError(
+        'workspace/missing-directory',
+        error.message,
+        { workspaceId: error.workspaceId, path: error.path },
+        { cause: error },
+      )
+    }
+    throw new RemoteError(
+      'gateway/internal',
+      error instanceof Error
+        ? error.message
+        : `failed to move session "${request.sessionId}": ${String(error)}`,
+      {},
+      error instanceof Error ? { cause: error } : undefined,
+    )
+  }
+
+  /**
+   * Delete one ordinary Session: stop its live Agent at once, then either
+   * remove its stored log now or arm that removal for the end of the undo
+   * window, during which {@link restore} withdraws it. Deletion is refused
+   * while any work still runs for the Session, so no turn, child, job, or
+   * scheduled delivery can write into the log while it is being removed. A
+   * Session already absent from both the live store and persistence resolves
+   * as `deleted: false`.
+   * @param request - Session identity to delete.
+   * @returns whether this call accepted the Session for deletion.
+   * @throws {RemoteError} `session/delete-active` with the reported activity,
+   *   `session/delete-subagent` for a delegated child, or a storage failure.
+   */
+  async delete(request: SessionDeleteRequest): Promise<SessionDeleteValue> {
+    return this.agents.withExclusiveSession(request.sessionId, async () => {
+      const sessionId = request.sessionId
+      const live = this.ctx.sessions.get(sessionId)
+      const persistence = this.ctx.get('sessionPersistence')
+      const stored = live === undefined && persistence !== undefined
+        ? await persistence.stat(sessionId)
+        : undefined
+      const header = live?.header ?? stored?.header
+      if (header === undefined) return { deleted: false }
+      if (header.origin === 'subagent') {
+        throw new RemoteError(
+          'session/delete-subagent',
+          `session "${sessionId}" is a subagent conversation; delete its parent Session instead`,
+          { sessionId },
+        )
+      }
+      const activity = await this.ctx.waterfall(
+        'workspace/session-activity', { sessionId }, () => Promise.resolve([]),
+      )
+      if (activity.length > 0) {
+        throw new RemoteError(
+          'session/delete-active',
+          `session "${sessionId}" still has running work; stop it before deleting the Session`,
+          { sessionId, activity },
+        )
+      }
+      if (live !== undefined) {
+        try {
+          await this.agents.disposeSession(sessionId)
+        } catch (error: unknown) {
+          throw new RemoteError(
+            'gateway/internal',
+            `failed to stop session "${sessionId}" before deletion: ${error instanceof Error ? error.message : String(error)}`,
+            {},
+            error instanceof Error ? { cause: error } : undefined,
+          )
+        }
+      }
+      // The accepted deletion hides the Session from every list at once; the
+      // irreversible part runs now, or at the end of the undo window.
+      await this.pendingDeletes.delete(sessionId)
+      // Live disposal already published a removal; a cold Session needs this
+      // one. The forwarded removal is idempotent, so publish unconditionally.
+      this.ctx.emit('api-session/removed', sessionId)
+      return { deleted: true }
+    })
+  }
+
+  /**
+   * Withdraw one delete request while its undo window is open.
+   * @param request - Session whose deletion should be withdrawn.
+   * @returns whether an armed deletion was cancelled; a closed window keeps the Session deleted.
+   */
+  restore(request: SessionRestoreRequest): SessionRestoreValue {
+    return { restored: this.pendingDeletes.restore(request.sessionId) }
+  }
+
+  /**
+   * Whether one Session's delete request is still inside its undo window.
+   * @param sessionId - Session to test.
+   * @returns whether the Session is hidden by a pending deletion.
+   */
+  isPendingDelete(sessionId: SessionId): boolean {
+    return this.pendingDeletes.has(sessionId)
+  }
+
+  /**
+   * Remove every stored log whose undo window is still open; shutdown calls
+   * this so an accepted deletion is never left half-done.
+   * @returns resolution after every armed purge settled.
+   */
+  async flushPendingDeletes(): Promise<void> {
+    await this.pendingDeletes.flush()
+  }
+
+  /**
+   * Irreversibly remove one accepted deletion: drop every Workspace, archive,
+   * and pin reference, then the stored log and its projection checkpoint.
+   * @param sessionId - Session whose stored trace is being removed.
+   * @throws {RemoteError} when the irreplaceable log itself cannot be removed.
+   */
+  private async purgeDeletedSession(sessionId: SessionId): Promise<void> {
+    const persistence = this.ctx.get('sessionPersistence')
+    // Remove locators before the irreplaceable log: a storage failure then
+    // leaves the Session visible as Ungrouped instead of half-hidden.
+    await this.ctx.workspaceRegistry.forgetSession(sessionId)
+    if (persistence !== undefined) {
+      try {
+        await persistence.delete(sessionId)
+      } catch (error: unknown) {
+        throw new RemoteError(
+          'gateway/internal',
+          `failed to delete the stored log for session "${sessionId}": ${error instanceof Error ? error.message : String(error)}`,
+          {},
+          error instanceof Error ? { cause: error } : undefined,
+        )
+      }
+    }
+    try {
+      await this.ctx.get('sessionProjectionCache')?.delete(sessionId)
+    } catch (error: unknown) {
+      // A stale checkpoint is derived, unused once the log is gone, and never
+      // worth reporting a deletion as failed after the log was removed.
+      this.ctx.logger.warn(`session-controller: projection checkpoint cleanup for "${sessionId}" failed: ${String(error)}`)
+    }
+  }
+
+  /**
    * Create a new ordinary Session from an exact event prefix. An explicit
    * `atSeq` is the inclusive cut; an omitted value selects the latest
    * completed-turn prefix. An open cut receives synthetic fork closers. A
@@ -296,6 +537,10 @@ export class SessionCommandController {
       )
     }
     const childId = brandString<SessionId>(`session-${randomUUID()}`)
+    // The child starts in the source's project, which is the assigned Workspace
+    // when one owns it and the recorded directory otherwise — a moved source
+    // therefore forks into its new project.
+    const projectCwd = this.ctx.workspaceRegistry.projectOf(source.header.id) ?? source.header.cwd
     const composition = await this.agents.composeAgent(this.agents.presetForObservation(source))
     try {
       const { provider, model } = this.ctx.agentDefaultModel.currentSelection()
@@ -303,6 +548,7 @@ export class SessionCommandController {
       const child = await source.data.fork(childId, {
         at: boundary,
         meta: {
+          ...(projectCwd === undefined ? {} : { cwd: projectCwd }),
           // A side conversation records its source so the source can list its side conversations.
           ...(request.origin === 'side' ? { origin: request.origin, parentSession: request.sessionId } : {}),
           ...(composition.agentPreset === undefined

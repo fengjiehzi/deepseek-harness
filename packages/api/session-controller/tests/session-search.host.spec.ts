@@ -192,6 +192,32 @@ describe('session.search', () => {
     expect(exec.signal).toBe(signal)
   })
 
+  it('restricts a scoped search to the named visible Session', async () => {
+    const ctx = await baseContext()
+    const one = header('one', '/one')
+    const two = header('two', '/two')
+    ctx.provide('sessionPersistence', testSessionPersistence(ctx, {
+      list: () => Promise.resolve([one, two]),
+    }) as never)
+    const searchSessions = vi.fn(() => Promise.resolve({ items: [hit('one'), hit('two')] }))
+    await installSearchQuery(ctx, searchSessions)
+    const remote = await createSessionTestRemote(ctx, defaults)
+    const signal = new AbortController().signal
+
+    await expect(remote.search({ query: 'match', sessionId: sid('one') }, signal)).resolves.toEqual({
+      ok: true,
+      value: { items: [{ sessionId: 'one', snippet: 'match 0' }], hasMore: false },
+    })
+    // A Session outside the visible set yields nothing and never reaches the index.
+    const calls = searchSessions.mock.calls.length
+    await expect(remote.search({ query: 'match', sessionId: sid('gone') }, signal)).resolves.toEqual({
+      ok: true,
+      value: { items: [], hasMore: false },
+    })
+    expect(searchSessions.mock.calls.length).toBe(calls)
+    await ctx.fiber.dispose()
+  })
+
   it('rejects invalid wire queries before invoking the search provider', async () => {
     const ctx = await baseContext()
     await createLiveSession(ctx, { id: sid('visible'), meta: header('visible') })

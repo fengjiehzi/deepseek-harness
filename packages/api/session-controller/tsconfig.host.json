@@ -24,6 +24,7 @@
     "src/web/controller.ts",
     "src/list.ts",
     "src/media-references.ts",
+    "src/pending-deletes.ts",
     "src/archived-session-gate.ts",
     "src/skill-catalog.ts",
     "src/continuation.ts"
@@ -88,6 +89,9 @@
     },
     {
       "path": "../../session/session-projection"
+    },
+    {
+      "path": "../../session/session-projection-cache"
     },
     {
       "path": "../../session/session-title"

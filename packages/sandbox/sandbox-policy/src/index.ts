@@ -34,6 +34,9 @@ import type { ProjectionHandle } from '@deepseek-ai/dsh-session-projection'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-tool-exec-host'
 import type {} from '@deepseek-ai/dsh-working-directory'
+// Type-only: the optional `workspaceRegistry` Context merge; the service reads it
+// through `ctx.get` because a composition without Workspaces stays valid.
+import type {} from '@deepseek-ai/dsh-workspace'
 
 export { SANDBOX_MODES, setSandboxMode } from './session-mode.ts'
 
@@ -210,12 +213,14 @@ export class SandboxPolicyService extends Service {
   /**
    * Resolve the complete policy for one capability call. An approved explicit
    * mode outranks the session's last `sandbox/mode` event, which outranks the
-   * deployment default. A session's working directory is its workspace-write
-   * boundary, so a Host move of the Session moves the boundary; the configured
-   * root is the fallback for agentless calls and, without the working-directory
-   * service, sessions without a header directory. Configured extra roots and
-   * this Session's active registrations are snapshotted together; existing
-   * operations and processes keep their policy.
+   * deployment default. The session's project directory is its workspace-write
+   * boundary — the Workspace that owns the Session, the working-directory
+   * service's value for it, or the directory recorded at creation when it
+   * belongs to none; a Host move of the Session therefore repoints the boundary
+   * without letting a model-driven `cd` widen it. The configured root is the
+   * fallback for agentless calls and sessions without a directory. Configured
+   * extra roots and this Session's active registrations are snapshotted
+   * together; existing operations and processes keep their policy.
    * @param request - optional session and approved mode override.
    * @returns the fully resolved per-call mode and absolute workspace root.
    * @throws `SandboxInvalidRootError` (`SANDBOX_INVALID_ROOT`) when the session's directory is
@@ -236,12 +241,13 @@ export class SandboxPolicyService extends Service {
   }
 
   /**
-   * The workspace-write boundary: the session's directory from the working-directory service; without
-   * that service its header directory, else the configured root.
+   * The workspace-write boundary: the Session's project directory from the
+   * Workspace registry, else the working-directory service's value, else its
+   * header directory, else the configured root.
    */
   private sessionWorkspaceRoot(session: Session | undefined): string {
     if (session === undefined) return this.workspaceRoot
-    const cwd = this.ctx.get('workingDirectory')?.get(session) ?? session.header.cwd
+    const cwd = this.projectDirectory(session)
     if (cwd === undefined) return this.workspaceRoot
     if (!isExecutionWorldPath(cwd)) {
       throw new SandboxInvalidRootError(cwd, 'the Session working directory must be an absolute execution-world path without NUL bytes', 'sandbox workspace root')
@@ -287,6 +293,21 @@ export class SandboxPolicyService extends Service {
    */
   overrideOf(session: Session): SandboxMode | undefined {
     return this.sandboxModeProjectionHandle.stateOf(session) ?? undefined
+  }
+
+  /**
+   * The directory that bounds writes for one session: its assigned Workspace
+   * when the composed registry owns it, else the working-directory service's
+   * value, else the directory recorded at creation. An absent Workspace registry
+   * keeps the pre-move behavior.
+   * @param session - calling session, or `undefined` for an agentless call.
+   * @returns the absolute project directory, or `undefined` without a session.
+   */
+  private projectDirectory(session: Session | undefined): string | undefined {
+    if (session === undefined) return undefined
+    return this.ctx.get('workspaceRegistry')?.projectOf(session.header.id)
+      ?? this.ctx.get('workingDirectory')?.get(session)
+      ?? session.header.cwd
   }
 }
 

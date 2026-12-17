@@ -33,18 +33,24 @@ import type {
   SessionControlFrame,
   SessionCreateRequest,
   SessionCreateValue,
+  SessionDeleteRequest,
+  SessionDeleteValue,
   SessionFollowFrame,
   SessionFollowRequest,
   SessionForkRequest,
   SessionForkValue,
   SessionListRequest,
   SessionListValue,
+  SessionMoveRequest,
+  SessionMoveValue,
   SessionEventsPage, SessionPageRequest, SessionEventFrame, SessionObserveEventRequest,
   SessionProjectionFrame, SessionStateRequest, SessionState, SessionWaitRequest, SessionWaitValue,
   SessionPromptRequest,
   SessionPromptValue,
   SessionRenameRequest,
   SessionRenameValue,
+  SessionRestoreRequest,
+  SessionRestoreValue,
   SessionSearchRequest,
   SessionSearchValue,
   SessionSelectModelRequest,
@@ -72,10 +78,15 @@ export interface Config {
   readonly nativeOpen?: never
   /** Positive integral milliseconds of list work before yielding between complete rows. */
   readonly listWorkSliceMs?: number
+  /**
+   * Milliseconds a deleted Session stays restorable before its stored log is
+   * removed. Zero removes it as the delete resolves.
+   */
+  readonly deleteUndoWindowMs?: number
 }
 
 /** Deployment policy after schema defaults have been applied. */
-type ResolvedConfig = Config & { readonly listWorkSliceMs: number }
+type ResolvedConfig = Config & { readonly listWorkSliceMs: number; readonly deleteUndoWindowMs: number }
 
 /** Host service backing the generated `ctx.remote.session` namespace. */
 export class SessionController extends TypertRemoteService {
@@ -97,6 +108,7 @@ export class SessionController extends TypertRemoteService {
   static Config: z<Config, ResolvedConfig> = z.object({
     nativeOpen: z.never().description('Moved to the workspace-files plugin configuration.'),
     listWorkSliceMs: z.natural().min(1).default(16),
+    deleteUndoWindowMs: z.natural().default(10_000),
   })
 
   private historyController!: HistoryController
@@ -108,6 +120,7 @@ export class SessionController extends TypertRemoteService {
   private controlState!: SessionControlController
   private listState!: ApiSessionList
   private readonly listWorkSliceMs: number
+  private readonly deleteUndoWindowMs: number
   private readonly promotions = new Set<Promise<void>>()
 
   /**
@@ -116,7 +129,9 @@ export class SessionController extends TypertRemoteService {
    */
   constructor(ctx: Context, config: Config) {
     super(ctx, 'sessionController', { namespace: 'session' })
-    this.listWorkSliceMs = SessionController.Config(config).listWorkSliceMs
+    const resolved = SessionController.Config(config)
+    this.listWorkSliceMs = resolved.listWorkSliceMs
+    this.deleteUndoWindowMs = resolved.deleteUndoWindowMs
   }
 
   protected async [Service.init](): Promise<void> {
@@ -124,7 +139,10 @@ export class SessionController extends TypertRemoteService {
     ctx.typert.resources.register('session', { resolve: resolveSessionResource })
     this.agents = new ApiSessionAgentController(ctx)
     this.agents.initialize()
-    this.commands = new SessionCommandController(ctx, this.agents, process.cwd())
+    this.commands = new SessionCommandController(ctx, this.agents, process.cwd(), this.deleteUndoWindowMs)
+    // An accepted deletion removes its log at the end of the undo window;
+    // shutdown runs every purge still armed so none is left half-done.
+    ctx.effect(() => () => this.commands.flushPendingDeletes(), 'session-controller.pending-deletes')
     ctx.effect(() => ctx.fileUploads.registerAgentResolver(async (sessionId) => {
       const result = await this.agents.resolveAgent(sessionId)
       if ('error' in result) throw result.error
@@ -213,21 +231,28 @@ export class SessionController extends TypertRemoteService {
   @Remote('list')
   async list(_request: SessionListRequest, signal: AbortSignal): Promise<SessionListValue> {
     const items = await this.listState.list(signal)
-    return { items: items.filter(item => this.ctx.remoteAccess.allows({ kind: 'session', id: item.sessionId })) }
+    return {
+      items: items.filter(item => !this.commands.isPendingDelete(item.sessionId)
+        && this.ctx.remoteAccess.allows({ kind: 'session', id: item.sessionId })),
+    }
   }
 
   /**
    * Search visible Session content without resuming an Agent. A non-owner
    * receives only the hits whose Session `allows()` admits; `hasMore`
    * describes the bounded result before that filtering.
-   * @param request - literal message-content query.
+   * @param request - literal message-content query and an optional Session scope.
    * @param signal - cancellation for list and search reads.
    * @returns authorized bounded Session search results.
    */
   @Remote('search')
   async search(request: SessionSearchRequest, signal: AbortSignal): Promise<SessionSearchValue> {
-    const result = await this.listState.search(request.query, signal)
-    return { ...result, items: result.items.filter(item => this.ctx.remoteAccess.allows({ kind: 'session', id: item.sessionId })) }
+    const result = await this.listState.search(request.query, signal, request.sessionId)
+    return {
+      ...result,
+      items: result.items.filter(item => !this.commands.isPendingDelete(item.sessionId)
+        && this.ctx.remoteAccess.allows({ kind: 'session', id: item.sessionId })),
+    }
   }
 
   /**
@@ -258,6 +283,48 @@ export class SessionController extends TypertRemoteService {
   @Remote('rename')
   rename(request: SessionRenameRequest): Promise<SessionRenameValue> {
     return this.commands.rename(request)
+  }
+
+  /**
+   * Move one existing Session into another Workspace after explicitly resuming
+   * it. The same Session, its history, and its identity are kept; the target
+   * project becomes the directory later turns operate in.
+   * @param request - Session identity and target Workspace.
+   * @returns the target Workspace and whether ownership changed.
+   * @throws when the Session is running (`session/agent-busy`), has other
+   * running work (`workspace/session-active`), or the target directory is
+   * unavailable (`workspace/missing-directory`).
+   */
+  @Remote('moveToWorkspace')
+  moveToWorkspace(request: SessionMoveRequest): Promise<SessionMoveValue> {
+    return this.commands.moveToWorkspace(request)
+  }
+
+  /**
+   * Delete one ordinary Session: hide it at once, then remove its stored log
+   * and derived state when the undo window closes. The Session must be idle; a
+   * delegated child Session is refused because its parent conversation owns it.
+   * @param request - Session identity to delete.
+   * @returns whether this call accepted the Session for deletion; an accepted
+   * Session stays restorable until its undo window closes.
+   * @throws when the Session still runs work (`session/delete-active`), is a
+   * subagent conversation (`session/delete-subagent`), or storage fails.
+   */
+  @Remote('delete')
+  delete(request: SessionDeleteRequest): Promise<SessionDeleteValue> {
+    return this.commands.delete(request)
+  }
+
+  /**
+   * Withdraw one accepted deletion while its undo window is open: the stored
+   * log was never removed, so the Session returns to every list.
+   * @param request - Session whose deletion should be withdrawn.
+   * @returns whether an armed deletion was cancelled; a closed window keeps the
+   * Session deleted.
+   */
+  @Remote('restore')
+  restore(request: SessionRestoreRequest): SessionRestoreValue {
+    return this.commands.restore(request)
   }
 
   /**

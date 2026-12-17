@@ -15,7 +15,9 @@ import type { SessionPendingInteraction } from '@deepseek-ai/dsh-client-ui-sessi
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client'
 import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
-import type { DirectoryFlowOwnerProps, WorkspaceActionRequest, WorkspaceBrowserProps } from '../src/client/contract/slots.ts'
+import type {
+  DirectoryFlowOwnerProps, SessionMoveDialogRequest, WorkspaceActionRequest, WorkspaceBrowserProps,
+} from '../src/client/contract/slots.ts'
 import { createWorkspaceShortcutControls } from '../src/client/shortcuts.ts'
 import { createWorkspaceViewStore, FLAT_SESSION_ORDER_KEY } from '../src/client/stores.ts'
 import { UNGROUPED_KEY } from '../src/client/tree.ts'
@@ -130,6 +132,13 @@ function mount(overrides: Partial<WorkspaceBrowserProps> = {}) {
     closeAddWorkspace: controls.closeAdd,
     setDirectoryBusy: controls.directoryBusy,
     requestSessionRename: controls.rename,
+    requestSessionMove: vi.fn(),
+    clearSearchScope: vi.fn(),
+    useSearchScope: selector => selector(null),
+    moveSessionToWorkspace: vi.fn(async () => {}),
+    archiveSessions: vi.fn(async () => {}),
+    deleteSessions: vi.fn(async () => {}),
+    useSessionMoveRequest: bindSnapshotSelector(createSnapshotStore<SessionMoveDialogRequest | null>(null)),
     wide: true,
     expandSidebar: vi.fn(),
     useSessions: hook(sessionState([])),
@@ -1149,6 +1158,83 @@ describe('WorkspaceBrowser', () => {
     expect(screen.getByRole('button', { name: '展开其余 2 个会话' })).toBeTruthy()
   })
 
+  it('moves a Session dragged onto another project section and reports the target', () => {
+    const moveSessionToWorkspace = vi.fn(async () => {})
+    const b = mount({
+      useSessions: hook(sessionState([summary('one', 2)])),
+      useWorkspaces: hook(workspaceState([workspace('alpha', ['one']), workspace('beta', [])])),
+      moveSessionToWorkspace,
+    })
+    fireEvent.click(screen.getByText('alpha'))
+    const source = screen.getByText('one').closest('[role="treeitem"]') as HTMLElement
+    const betaSection = screen.getByText('beta').closest<HTMLElement>('[class*="groupSection"]')!
+
+    fireEvent.dragStart(source, { dataTransfer: dragData() })
+    // Hovering the target section marks it as the drop destination.
+    fireDrag(betaSection, 'dragOver', 100)
+    expect(betaSection.className).toContain('groupDropInto')
+    expect(moveSessionToWorkspace).not.toHaveBeenCalled()
+
+    fireDrag(betaSection, 'drop', 100)
+    expect(moveSessionToWorkspace).toHaveBeenCalledExactlyOnceWith('one', 'beta')
+    expect(b.store.getSnapshot().sessionOrderByAccount).toEqual({})
+    b.view.unmount()
+  })
+
+  it('does not move a Session dropped back on its own section', () => {
+    const moveSessionToWorkspace = vi.fn(async () => {})
+    mount({
+      useSessions: hook(sessionState([summary('one', 2)])),
+      useWorkspaces: hook(workspaceState([workspace('alpha', ['one']), workspace('beta', [])])),
+      moveSessionToWorkspace,
+    })
+    fireEvent.click(screen.getByText('alpha'))
+    const source = screen.getByText('one').closest('[role="treeitem"]') as HTMLElement
+    const alphaSection = screen.getByText('alpha').closest<HTMLElement>('[class*="groupSection"]')!
+    fireEvent.dragStart(source, { dataTransfer: dragData() })
+    fireDrag(alphaSection, 'drop', 100)
+    expect(moveSessionToWorkspace).not.toHaveBeenCalled()
+  })
+
+  it('runs the selection bar over the checked Sessions', async () => {
+    localStorage.clear()
+    localStorage.setItem('dsh.workspace.view.v5', JSON.stringify({
+      groupBy: 'workspace', orderBy: 'updated', groupExpansion: { alpha: true }, sessionOrderByAccount: {},
+    }))
+    const archiveSessions = vi.fn(async () => {})
+    const deleteSessions = vi.fn(async () => {})
+    const requestSessionMove = vi.fn()
+    const b = mount({
+      useSessions: hook(sessionState([summary('one', 3), summary('two', 2)])),
+      useWorkspaces: hook(workspaceState([workspace('alpha', ['one', 'two'])])),
+      archiveSessions, deleteSessions, requestSessionMove,
+    })
+
+    fireEvent.click(screen.getByRole('button', { name: '批量选择' }))
+    const boxes = screen.getAllByRole('checkbox')
+    expect(boxes).toHaveLength(2)
+    fireEvent.click(boxes[0]!)
+    fireEvent.click(boxes[1]!)
+    expect(screen.getByText('已选 2 个')).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('button', { name: '移动' }))
+    expect(requestSessionMove).toHaveBeenCalledExactlyOnceWith({ sessionIds: ['one', 'two'] })
+
+    fireEvent.click(screen.getByRole('button', { name: '批量选择' }))
+    fireEvent.click(screen.getAllByRole('checkbox')[0]!)
+    fireEvent.click(screen.getByRole('button', { name: '归档' }))
+    await waitFor(() => { expect(archiveSessions).toHaveBeenCalledExactlyOnceWith(['one']) })
+    expect(screen.queryByRole('button', { name: '取消选择' })).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: '批量选择' }))
+    fireEvent.click(screen.getAllByRole('checkbox')[0]!)
+    fireEvent.click(screen.getByRole('button', { name: '删除' }))
+    const dialog = screen.getByRole('dialog')
+    fireEvent.click(within(dialog).getByRole('button', { name: '删除' }))
+    await waitFor(() => { expect(deleteSessions).toHaveBeenCalledExactlyOnceWith(['one']) })
+    b.view.unmount()
+  })
+
   it('discards manual positions on recency selection and switches to Manual on drag', async () => {
     const initial = sessionState([summary('one', 3), summary('two', 2)])
     const b = mount({
@@ -1619,6 +1705,40 @@ describe('WorkspaceBrowser', () => {
       expect(screen.getByRole('button', { name: '收起' })).toBeTruthy()
       expect(scrollIntoView).toHaveBeenCalledWith({ block: 'nearest' })
       expect(scrollIntoView.mock.instances.at(-1)).toBe(targetRow)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('scopes the search to the named Session and clears the scope from its chip', async () => {
+    vi.useFakeTimers()
+    try {
+      const searchSessions = vi.fn(async () => ({ items: [], hasMore: false }))
+      const clearSearchScope = vi.fn()
+      const b = mount({
+        useSessions: hook(sessionState([
+          summary('alpha-one', 2, { displayTitle: 'Alpha one' }),
+          summary('beta-two', 1, { displayTitle: 'Beta two' }),
+        ])),
+        useWorkspaces: hook(workspaceState([workspace('alpha', ['alpha-one', 'beta-two'])])),
+        searchSessions,
+        useSearchScope: selector => selector({ sessionId: sid('alpha-one'), title: 'Alpha one' }),
+        clearSearchScope,
+      })
+
+      expect(screen.getByText('仅搜索“Alpha one”')).toBeTruthy()
+      const input = screen.getByPlaceholderText<HTMLInputElement>('搜索会话名称')
+      fireEvent.change(input, { target: { value: 'beta-two' } })
+      await act(async () => { await vi.advanceTimersByTimeAsync(250) })
+
+      // The scoped Session id reaches the Host search, and the other Session's
+      // metadata match is excluded locally.
+      expect(searchSessions).toHaveBeenCalledWith('beta-two', expect.any(AbortSignal), 'alpha-one')
+      expect(screen.queryByText('Beta two')).toBeNull()
+
+      fireEvent.click(screen.getByRole('button', { name: '清除搜索范围' }))
+      expect(clearSearchScope).toHaveBeenCalled()
+      b.view.unmount()
     } finally {
       vi.useRealTimers()
     }

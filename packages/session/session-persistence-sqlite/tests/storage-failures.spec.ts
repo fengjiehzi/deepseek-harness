@@ -318,7 +318,7 @@ it.each([
     const db = new DatabaseSync(path)
     try {
       db.exec(`PRAGMA foreign_keys = OFF; PRAGMA ignore_check_constraints = ON; DROP TRIGGER segments_no_reparent;
-        DROP TRIGGER events_no_update; DROP TRIGGER events_no_delete;`)
+        DROP TRIGGER events_no_update;`)
       const head = "(SELECT head_segment_id FROM sessions WHERE session_id = 'child')"
       if (fault === 'missing-segment') db.exec(`DELETE FROM segments WHERE segment_id = ${head}`)
       if (fault === 'missing-parent') db.exec(`UPDATE segments SET parent_id = 999 WHERE segment_id = ${head}`)
@@ -876,7 +876,7 @@ it('forks an earlier ancestor prefix and refuses invalid ancestry during cut sel
   finally { await grandchild.close() }
   const db = new DatabaseSync(path)
   try {
-    db.exec('DROP TRIGGER paths_no_update; DROP TRIGGER paths_no_delete')
+    db.exec('DROP TRIGGER paths_no_update')
     const ancestors = "segment_id = (SELECT head_segment_id FROM sessions WHERE session_id = 'child') AND member_id != segment_id"
     db.exec(`UPDATE segment_paths SET end_seq = 0 WHERE ${ancestors}`)
     await expect(sharedHistory(logs, SessionId('child'), SessionId('invalid'), [event(0)])).rejects.toThrow('offset')

@@ -271,6 +271,13 @@ export type DirectoryPickingInjected = {
 /** Component-side view of the picking share: the bound occupancy selector hook. */
 export type DirectoryPickingHooks = PropsHooks<DirectoryPickingInjected['hooks']>
 
+/** One Session the open search is restricted to, named by the row that asked. */
+export interface SessionSearchScope {
+  readonly sessionId: SessionId
+  /** Display title named in the scope chip. */
+  readonly title: string
+}
+
 /**
  * Browser-private injected share (arrives via the register inject factory).
  * Data reads use the global framework hooks; these are the Host actions the
@@ -283,6 +290,8 @@ export type WorkspaceBrowserInjected = {
     workspaceActionRequest: HostObservable<WorkspaceActionRequest | null>
     /** Instance id of the element that opened the shared context menu. */
     contextMenuOpener: HostObservable<string | null>
+    /** The move-to-project request raised by a row menu, until its dialog settles. */
+    sessionMoveRequest: HostObservable<SessionMoveDialogRequest | null>
     /**
      * Fixed Host facts, reached through a hook rather than injected as values:
      * the renderer memoizes an entry's inject result for the registration's
@@ -292,6 +301,8 @@ export type WorkspaceBrowserInjected = {
     hostInfo: HostObservable<RemoteHostFacts>
     workspaceShortcuts: HostObservable<WorkspaceShortcutState>
     shortcuts: HostObservable<readonly ShortcutCatalogEntry[]>
+    /** Search scope raised by a row menu; null searches every Session. */
+    searchScope: HostObservable<SessionSearchScope | null>
   }
   /** Open the browser search and focus its input. */
   requestSearch: () => void
@@ -311,16 +322,22 @@ export type WorkspaceBrowserInjected = {
   open: (sessionId: SessionId) => void
   /**
    * Search current visible conversation messages. The Host fixes the result
-   * bound; `hasMore` means the query needs narrowing.
+   * bound; `hasMore` means the query needs narrowing. A Session scope restricts
+   * both the Host content search and the local metadata matches.
    */
   searchSessions: (
     query: string,
     signal: AbortSignal,
+    sessionId?: SessionId,
   ) => Promise<{ items: readonly SessionSearchResultItem[]; hasMore: boolean }>
+  /** Clear the open search's Session scope and search every Session again. */
+  clearSearchScope: () => void
   /** Maximum number of merged rows rendered for one search. */
   searchResultLimit: number
   /** Open the Session rename dialog (a row title double-click); the rename action entry raises the same request. */
   requestSessionRename: (sessionId: SessionId, currentTitle: string) => void
+  /** Open the move-to-project dialog for one row. */
+  requestSessionMove: (request: SessionMoveDialogRequest) => void
   /** Tell the user an archived row cannot be opened (a click on it). */
   notifyArchivedNotOpenable: () => void
   /** Rename a Host Workspace (rejects on name conflict; resolves on durability). */
@@ -332,6 +349,16 @@ export type WorkspaceBrowserInjected = {
    * Omitted anchor appends to the end.
    */
   insertWorkspaceBefore: (workspaceId: WorkspaceId, beforeWorkspaceId?: WorkspaceId) => Promise<void>
+  /**
+   * Move a Session to another Workspace from a drag-and-drop gesture: the same
+   * Session and history are kept, the notice names the target project, and a
+   * Host refusal raises the move failure notice instead of throwing.
+   */
+  moveSessionToWorkspace: (sessionId: SessionId, workspaceId: WorkspaceId) => Promise<void>
+  /** Archive every checked Session; failures are counted into one notice. */
+  archiveSessions: (sessionIds: readonly SessionId[]) => Promise<void>
+  /** Delete every checked Session after the caller confirmed; failures are counted into one notice. */
+  deleteSessions: (sessionIds: readonly SessionId[]) => Promise<void>
   /** Remove a Session from the registry-global archived set (the search results' restore button). */
   unarchiveSession: (sessionId: SessionId) => Promise<void>
   /** Adopt a picked host directory as a real Workspace before targeting a Session. */
@@ -355,6 +382,9 @@ export type SessionRowActionProps<Injected extends object = object> =
 
 /** One transient Workspace notice rendered by the overlay toast entry. */
 export type RowToast =
+  | { kind: 'sessionDeleted'; sessionId: SessionId }
+  /** A restore was asked for after the Host's undo window had already closed. */
+  | { kind: 'deleteUndoFailed' }
   | { kind: 'archived'; sessionId: SessionId; message?: string; tone?: 'success' | 'warning' }
   | { kind: 'stoppedAndArchived'; sessionId: SessionId; message?: string; tone?: 'success' | 'warning' }
   /** A Workspace's Sessions were archived together; `count` is how many this action archived. */
@@ -370,6 +400,13 @@ export type RowToast =
   | { kind: 'unpinFailed' }
   | { kind: 'archivedNotOpenable' }
   | { kind: 'defaultWorkspaceFailed' }
+  | { kind: 'moved'; project: string }
+  | { kind: 'moveFailed'; message: string }
+  /** A selection-bar batch finished; `count` names how many Sessions it changed. */
+  | { kind: 'batchArchived'; count: number }
+  | { kind: 'batchArchiveFailed'; count: number }
+  | { kind: 'batchDeleted'; count: number }
+  | { kind: 'batchDeleteFailed'; count: number }
   | { kind: 'forkRequiresOpen'; sessionId: SessionId }
   | { kind: 'shortcutForkFailed'; reason: 'unavailable' | 'failed' }
   /**
@@ -456,6 +493,68 @@ export interface SessionArchiveConfirmInjected {
   stopAndArchiveSession: (sessionId: SessionId) => Promise<void>
 }
 
+/**
+ * A move-to-project request: the Sessions to move, the row title when one row
+ * asked, and the project they currently belong to (absent when ungrouped).
+ */
+export interface SessionMoveDialogRequest {
+  /** Sessions to move; a row menu passes one, the selection bar passes many. */
+  sessionIds: readonly SessionId[]
+  /** The row's display title; absent when a selection asked for the move. */
+  displayTitle?: string
+  /** Current owning Workspace, excluded from the target list; absent when ungrouped. */
+  currentWorkspaceId?: WorkspaceId
+}
+
+/**
+ * Move-to-project dialog share: the pending request, its settlement, and the
+ * Host hop the dialog confirms with. A refusal keeps the dialog open with the
+ * Host's code and, for running work, the reported activity.
+ */
+export interface MoveSessionInjected {
+  hooks: {
+    /** The move asked for, until the dialog consumes or cancels it. */
+    sessionMoveRequest: HostObservable<SessionMoveDialogRequest | null>
+  }
+  /** Consume or cancel the pending request. */
+  settleSessionMove: () => void
+  /**
+   * Move Sessions to another Workspace, refreshing the Host-authoritative
+   * list so each row's project path and title fallback follow.
+   * @param sessionIds - Sessions to move in one gesture.
+   * @param workspaceId - target Workspace.
+   * @throws {Error} whose `name` is `SessionMoveError` carrying the Host refusal.
+   */
+  moveSession: (sessionIds: readonly SessionId[], workspaceId: WorkspaceId) => Promise<void>
+}
+
+/** A permanent-delete request the row menu asked for. */
+export interface SessionDeleteDialogRequest {
+  /** Session to delete. */
+  sessionId: SessionId
+  /** The row's display title, named in the dialog. */
+  displayTitle: string
+}
+
+/**
+ * Delete dialog share: the pending request, its settlement, and the Host hop
+ * the dialog confirms with. A refusal keeps the dialog open with the Host's
+ * code and, for running work, the reported activity.
+ */
+export interface DeleteSessionInjected {
+  hooks: {
+    /** The deletion asked for, until the dialog consumes or cancels it. */
+    sessionDeleteRequest: HostObservable<SessionDeleteDialogRequest | null>
+  }
+  /** Consume or cancel the pending request. */
+  settleSessionDelete: () => void
+  /**
+   * Permanently delete a Session, refreshing the local list.
+   * @throws {Error} whose `name` is `SessionDeleteError` carrying the Host refusal.
+   */
+  deleteSession: (sessionId: SessionId) => Promise<void>
+}
+
 /** Fork action share. */
 export interface ForkSessionInjected {
   /** Fork a Session at its last completed turn; the child arrives through the Host list. */
@@ -506,6 +605,8 @@ export interface RowToastInjected {
 
 /** Business callbacks injected into their keyed Toast presentations. */
 export interface RowToastActions {
+  /** Withdraw a deletion from its notice while the Host's undo window is open. */
+  undoDelete: (sessionId: SessionId) => void
   /** Undo an archive from its notice. */
   undoArchive: (sessionId: SessionId) => void
   /** Switch the archived filter to "show" so the archived row is back in view. */
@@ -527,6 +628,20 @@ export type SessionArchiveConfirmProps =
   & PropsLocale<'workspace'>
   & Omit<SessionArchiveConfirmInjected, 'hooks'>
   & PropsHooks<SessionArchiveConfirmInjected['hooks']>
+
+/** Props of the permanent-delete dialog entry in `shell.overlay`. */
+export type SessionDeleteDialogProps =
+  PropsRuntime<'shell.overlay'>
+  & PropsLocale<'workspace'>
+  & Omit<DeleteSessionInjected, 'hooks'>
+  & PropsHooks<DeleteSessionInjected['hooks']>
+
+/** Props of the move-to-project dialog entry in `shell.overlay`. */
+export type SessionMoveDialogProps =
+  PropsRuntime<'shell.overlay'>
+  & PropsLocale<'workspace'>
+  & Omit<MoveSessionInjected, 'hooks'>
+  & PropsHooks<MoveSessionInjected['hooks']>
 
 /** Props of the existing overlay's keyed notice dispatcher. */
 export type RowToastProps =

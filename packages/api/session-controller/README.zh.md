@@ -70,6 +70,10 @@ Session 对象还承载本地提交回显：`session.beginSubmission` 在调用�
 
 Fork 将 `atSeq` 选定的含边界事件前缀（包括开放轮次内的截点）复制到独立 Session；只有 `side` 子会话把源会话记录为 `parentSession`，其客户端占位项带有对应的 `parentSessionId`。列表缩进仅适用于 subagent 来源的行，side 子会话和保留父 ID 的历史普通 fork 都不缩进。工作区绑定及可选标题递增使用本次操作选定的源会话；递增时会跳过其他由 Host 列出的标题已使用的编号。子会话在合成的 fork 结果和结束事件之前记录继承标记。省略 `atSeq` 时选择最近已结束轮次及其独立尾部，在下一轮次或排队输入之前停止；不存在的事件会被拒绝。聊天操作选择已结束轮次。
 
+移动保留同一个既有会话（身份与全部历史），只改变它所属的 Workspace。`moveToWorkspace` 先解析或恢复普通 Agent，再把会话的有效工作目录提交到目标项目，最后请求 Workspace 注册表移动账户；若账户移动被拒绝，会恢复原工作目录。会话头部记录目录从不改写，因此所有需要“项目目录”的地方都按 `projectOf(sessionId) ?? header.cwd` 解析，刷新后的会话列表报告目标路径。回合正在运行的会话按 `session/agent-busy` 拒绝，存在其他运行中工作（子代理、后台任务、定时提醒）时按 `workspace/session-active` 拒绝并列出内容，目标目录不可用时按 `workspace/missing-directory` 拒绝；这几种情况都不写入任何状态。
+
+`delete` 永久删除一个普通会话。若 `workspace/session-activity` 提供方报告仍有工作运行，或目标是子智能体会话（`session/delete-subagent`），则拒绝删除。对空闲的在线会话先销毁其 Agent，再移除所有工作区归属、归档和置顶记录，删除已存储日志与投影检查点；若销毁在线会话时尚未发出 `api-session/removed`，则补发。在线状态与持久化中都不存在的会话返回 `{ deleted: false }`；存储删除失败会显式报错，且该行仍以“未分组”可见。
+
 恢复会话时若已有写句柄占用，返回 `session/writer-held`，并携带会话 id；其他恢复失败仍返回 `gateway/internal`。
 
 `loadThrough(seq)` 在共享目标被覆盖或加载结束前私下保留较早页面，随后把成功取得的页面按顺序作为一次前插发布。历史加载期间实时事件仍然可见。后续页面失败时保留已成功取得的部分；历史窗口被替换时丢弃被替换窗口的暂存页面。普通 `loadOlder()` 准备并消费 Host 选取的一页；传入 `{ deferConsumption: true }` 时保留这一页，直到 `consumeOlder()` 同步发布。暂存页阻止重复普通请求，但不阻止实时事件。`historyLoadStatus` 区分 `idle`、`loading`、`pendingConsumption` 和 `error`；`loadingOlder` 从 `loading` 派生，包含 Turn 跳转。失败和无进展页面允许明确重试，不伪装成历史耗尽。`historyWasPartial` 在客户端 Session 生命周期内记住可见窗口曾不完整，重连保留，但不持久化呈现状态。

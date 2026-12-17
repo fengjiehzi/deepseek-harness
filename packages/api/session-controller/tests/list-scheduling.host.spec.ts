@@ -54,6 +54,9 @@ async function harness(rows: readonly Row[], summaryMs = 8, workSliceMs = 8) {
   await ctx.plugin(SessionProjectionRegistry)
   await ctx.plugin(AgentRegistry)
   ctx.provide('attachments', { imageLimits: TEST_IMAGE_LIMITS } as never)
+  // The list owner asks the Workspace registry which project owns each row; this
+  // fixture composes none, so every row keeps its recorded-header fallback.
+  ctx.provide('workspaceRegistry', { projectOf: () => undefined } as never)
   const list = new ApiSessionList(ctx, workSliceMs)
   await list.initialize()
   const clock = { now: 0 }
@@ -210,7 +213,6 @@ describe('Session-list work slices', () => {
     } as never)
     h.ctx.provide('fileUploads', { registerAgentResolver: () => dispose } as never)
     h.ctx.provide('agentDefaultModel', { currentSelection: () => ({ provider: 'test', model: 'test' }) } as never)
-    h.ctx.provide('workspaceRegistry', { list: () => [], archivedSessionIds: [] } as never)
     const controller = await createSessionTestController(h.ctx, {
       listWorkSliceMs: 4,
       defaultModelSelection: () => ({ provider: 'test', model: 'test' }), cwd: '/tmp',

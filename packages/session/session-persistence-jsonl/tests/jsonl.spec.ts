@@ -9,7 +9,9 @@ import { dirname, join, relative, resolve } from 'node:path'
 import { scheduler } from 'node:timers/promises'
 import { SESSION_FORMAT_VERSION, SessionLogOffset, SessionSeq, type SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
-import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
+import {
+  SessionAlreadyOwnedError, SessionPersistenceNotFoundError, type SessionPersistence,
+} from '@deepseek-ai/dsh-session-persistence'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import {
   assertNoRetiredHeaderFields, encodeSegment, eventLines, generationLogFilename, generationLogPath,
@@ -3003,5 +3005,68 @@ describe('JsonlSessionPersistence listing concurrency', () => {
     await expect(listingCtx.sessionPersistence.list()).rejects.toBe(laterSessionFailure)
     listingProbe.failures.set(earlierSession, earlierSessionFailure)
     await expect(listingCtx.sessionPersistence.list()).rejects.toBe(earlierSessionFailure)
+  })
+})
+
+describe('JsonlSessionPersistence: permanent deletion', () => {
+  it('removes every generation and is idempotent', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-jsonl-delete-'))
+    dirs.push(dir)
+    const ctx = new Context()
+    liveContexts.push(ctx)
+    await ctx.plugin(JsonlSessionPersistence, { root: dir, compression: 'none' })
+    const persistence = ctx.sessionPersistence
+    const header = meta('delete-me', '/work-delete')
+    await writeLog(persistence, header, oneTurnLog())
+    expect((await persistence.list()).map(row => row.header.id)).toEqual(['delete-me'])
+
+    await persistence.delete(header.id)
+    expect(await persistence.list()).toEqual([])
+    expect(await persistence.stat(header.id)).toBeUndefined()
+    await expect(persistence.open(header.id, 'read')).rejects.toBeInstanceOf(SessionPersistenceNotFoundError)
+    await expect(stat(sessionDir(dir, header.cwd, header.id)))
+      .rejects.toMatchObject({ code: 'ENOENT' })
+
+    // An absent id is a successful no-op so a retried deletion converges.
+    await expect(persistence.delete(header.id)).resolves.toBeUndefined()
+  })
+
+  it('refuses while an in-process writer owns the log', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-jsonl-delete-owned-'))
+    dirs.push(dir)
+    const ctx = new Context()
+    liveContexts.push(ctx)
+    await ctx.plugin(JsonlSessionPersistence, { root: dir, compression: 'none' })
+    const persistence = ctx.sessionPersistence
+    const header = meta('delete-owned', '/work-delete')
+    const writer = await persistence.create(header)
+    await writer.append(oneTurnLog())
+
+    await expect(persistence.delete(header.id)).rejects.toBeInstanceOf(SessionAlreadyOwnedError)
+    expect((await persistence.list()).map(row => row.header.id)).toEqual(['delete-owned'])
+
+    await writer.close()
+    await expect(persistence.delete(header.id)).resolves.toBeUndefined()
+    expect(await persistence.list()).toEqual([])
+  })
+
+  it('refuses while another backend instance in this process holds the write lease', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'dsh-jsonl-delete-lease-'))
+    dirs.push(dir)
+    const first = new Context()
+    const second = new Context()
+    liveContexts.push(first, second)
+    await first.plugin(JsonlSessionPersistence, { root: dir, compression: 'none' })
+    await second.plugin(JsonlSessionPersistence, { root: dir, compression: 'none' })
+    const header = meta('delete-lease', '/work-delete')
+    await writeLog(first.sessionPersistence, header, oneTurnLog())
+    const writer = await second.sessionPersistence.open(header.id, 'write')
+    try {
+      await expect(first.sessionPersistence.delete(header.id)).rejects.toBeInstanceOf(SessionAlreadyOwnedError)
+      expect((await first.sessionPersistence.list()).map(row => row.header.id)).toEqual(['delete-lease'])
+    } finally {
+      await writer.close()
+    }
+    await expect(first.sessionPersistence.delete(header.id)).resolves.toBeUndefined()
   })
 })

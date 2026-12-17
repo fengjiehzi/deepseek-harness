@@ -43,34 +43,54 @@ export function WorkspaceId(id: string): WorkspaceId {
 }
 
 /**
- * An archiveSession or pinSession request named a session neither live nor in
- * session persistence — a definite miss only; storage faults propagate as
- * themselves.
+ * An archiveSession, pinSession, or moveSession request named a session neither
+ * live nor in session persistence — a definite miss only; storage faults
+ * propagate as themselves.
  */
 export class WorkspaceUnknownSessionError extends Error {
   /**
    * @param sessionId - The unknown session id.
    * @param verb - The registry operation that named the session.
    */
-  constructor(readonly sessionId: SessionId, verb: 'archive' | 'pin') {
+  constructor(readonly sessionId: SessionId, verb: 'archive' | 'pin' | 'move') {
     super(`cannot ${verb} session '${sessionId}': live sessions and session persistence hold no such session`)
     this.name = 'WorkspaceUnknownSessionError'
   }
 }
 
 /**
- * An archiveSession request named a session that at least one
+ * An archiveSession or moveSession request named a session that at least one
  * `workspace/session-activity` listener reported active. Nothing was written;
- * `activity` names what must stop before the session can be archived.
+ * `activity` names what must stop before the session can be archived or moved.
  */
 export class WorkspaceActiveSessionError extends Error {
   /**
    * @param sessionId - The active session id.
    * @param activity - The reported activity, in listener order.
+   * @param verb - The refused registry operation.
    */
-  constructor(readonly sessionId: SessionId, readonly activity: readonly SessionActivity[]) {
-    super(`cannot archive session '${sessionId}': the session is active (${activity.map(entry => entry.kind).join(', ')})`)
+  constructor(
+    readonly sessionId: SessionId,
+    readonly activity: readonly SessionActivity[],
+    readonly verb: 'archive' | 'move' = 'archive',
+  ) {
+    super(`cannot ${verb} session '${sessionId}': the session is active (${activity.map(entry => entry.kind).join(', ')})`)
     this.name = 'WorkspaceActiveSessionError'
+  }
+}
+
+/**
+ * A moveSession request named a target Workspace whose directory is no longer
+ * usable, so no conversation can be handed to it. Nothing was written.
+ */
+export class WorkspaceMissingTargetDirectoryError extends Error {
+  /**
+   * @param workspaceId - The target Workspace id.
+   * @param path - The target's stored canonical directory.
+   */
+  constructor(readonly workspaceId: WorkspaceId, readonly path: string) {
+    super(`cannot move a session to workspace '${workspaceId}': its directory '${path}' is unavailable`)
+    this.name = 'WorkspaceMissingTargetDirectoryError'
   }
 }
 
@@ -118,6 +138,16 @@ export class WorkspaceOrderInvalidError extends Error {
     super(`cannot reorder unknown workspace '${workspaceId}'`)
     this.name = 'WorkspaceOrderInvalidError'
   }
+}
+
+/** Outcome of one explicit Session move between Workspaces. */
+export interface MoveSessionResult {
+  /** The Workspace the Session now belongs to. */
+  readonly targetWorkspaceId: WorkspaceId
+  /** The Workspace the Session left; absent when it belonged to none. */
+  readonly sourceWorkspaceId?: WorkspaceId
+  /** False when the Session already belonged to the target and nothing was written. */
+  readonly moved: boolean
 }
 
 
@@ -188,6 +218,16 @@ declare module '@deepseek-ai/cordis' {
      * @mode parallel
      */
     'workspace/session-unarchiving'(request: SessionActivityRequest): Promise<void> | void
+
+    /**
+     * Announce that a Session's stored log is being removed, after every
+     * registry reference to it dropped. Listeners delete whatever else is
+     * keyed by the identity; the registry logs a listener failure and the
+     * deletion continues, because it has already been accepted.
+     * @param sessionId - Session whose stored log is being removed.
+     * @mode parallel
+     */
+    'workspace/session-deleted'(sessionId: SessionId): Promise<void> | void
   }
 }
 
@@ -272,7 +312,8 @@ export class WorkspaceRegistry extends Service {
 
   private readonly host: WorkspaceEntityHost = {
     table: () => this.requireTable(),
-    candidateMatches: (id, path) => this.sessionPaths.get(id) === path || this.missingSessionPaths.has(id),
+    candidateKnown: id =>
+      this.sessionPaths.has(id) || this.missingSessionPaths.has(id) || this.headers.has(id),
     readSessionHeader: id => this.readSessionHeader(id),
     sessionHeader: (id) => {
       const header = this.headers.get(id)
@@ -608,6 +649,150 @@ export class WorkspaceRegistry extends Service {
         pinnedSessionIds: state.pinnedSessionIds.filter(id => id !== sessionId),
       })
     })
+  }
+
+  /**
+   * The project directory one session currently belongs to: the stored path of
+   * the Workspace whose account holds it, or `undefined` for an ungrouped
+   * session. Reads the durable table on every call, so an explicit move is
+   * visible immediately and after a restart without a separate cache.
+   * @param sessionId - Session to locate.
+   * @returns the assigned project's canonical directory, when one owns it.
+   */
+  projectOf(sessionId: SessionId): string | undefined {
+    for (const [, record] of this.requireTable().entries()) {
+      if (record.sessionIds.includes(sessionId)) return record.path
+    }
+    return undefined
+  }
+
+  /**
+   * Drop every registry reference to a Session whose stored log is being
+   * permanently deleted: the registry-global archive and pin sets, every
+   * Workspace account entry, and the cached header index. The call is
+   * idempotent and performs no session-existence check, so it can complete a
+   * deletion that already removed the log. It never touches the log itself.
+   * Resolution is followed by one `workspace/session-deleted` announcement, so
+   * consumers holding the identity can drop what they own.
+   * @param sessionId - The Session being deleted.
+   * @returns resolution after the durable registry state drops the id.
+   */
+  async forgetSession(sessionId: SessionId): Promise<void> {
+    await this.enqueueOperation(async () => {
+      const state = this.requireState()
+      const archived = state.archivedSessionIds.includes(sessionId)
+      const pinned = state.pinnedSessionIds.includes(sessionId)
+      if (archived || pinned) {
+        await this.setState({
+          ...state,
+          archivedSessionIds: archived
+            ? state.archivedSessionIds.filter(id => id !== sessionId)
+            : state.archivedSessionIds,
+          pinnedSessionIds: pinned
+            ? state.pinnedSessionIds.filter(id => id !== sessionId)
+            : state.pinnedSessionIds,
+        })
+      }
+      for (const [workspaceId, record] of this.requireTable().entries()) {
+        if (!record.sessionIds.includes(sessionId)) continue
+        const entity = this.entities.get(workspaceId)
+        if (entity === undefined) {
+          throw new Error(
+            `cannot forget session '${sessionId}': workspace '${workspaceId}' owns an account without an entity`,
+          )
+        }
+        await entity.detachSession(sessionId)
+      }
+      this.headers.delete(sessionId)
+      this.sessionPaths.delete(sessionId)
+      this.missingSessionPaths.delete(sessionId)
+      this.invalidSessionPaths.delete(sessionId)
+    })
+    try {
+      await this.ctx.parallel('workspace/session-deleted', sessionId)
+    } catch (error: unknown) {
+      this.ctx.logger.warn(
+        `workspace: a Session-deleted listener failed for '${sessionId}': ${String(error)}`,
+      )
+    }
+  }
+
+  /**
+   * Move one existing session into another Workspace without touching the
+   * session itself. Ownership truth is each record's account: the source
+   * account loses the id before the target account gains it, so a crash
+   * between the two writes leaves a valid Ungrouped session instead of a
+   * duplicate account. The recorded header cwd keeps naming the original
+   * project — that is why the target write is `adoptSession`, not the
+   * validated `attachSession`. A session with running work is refused before
+   * anything is written; moving a session into the Workspace it already
+   * belongs to resolves with `moved: false` and writes nothing.
+   * @param sessionId - The session to move.
+   * @param targetWorkspaceId - The Workspace that should own it.
+   * @returns which accounts changed.
+   * @throws WorkspaceUnknownSessionError when neither live state nor persistence holds the session.
+   * @throws WorkspaceMissingTargetDirectoryError when the target directory is unavailable.
+   * @throws WorkspaceActiveSessionError when a provider reports running work.
+   */
+  moveSession(sessionId: SessionId, targetWorkspaceId: WorkspaceId): Promise<MoveSessionResult> {
+    return this.enqueueOperation(async () => {
+      const target = this.entities.get(targetWorkspaceId)
+      if (target === undefined) {
+        throw new Error(`cannot move session '${sessionId}': unknown workspace '${targetWorkspaceId}'`)
+      }
+      if (!(await this.sessionKnown(sessionId))) {
+        throw new WorkspaceUnknownSessionError(sessionId, 'move')
+      }
+      if (await target.status() !== 'ok') {
+        throw new WorkspaceMissingTargetDirectoryError(target.id, target.path)
+      }
+      const source = this.accountOf(sessionId)
+      if (source !== undefined && source.workspaceId === target.id) {
+        return { targetWorkspaceId: target.id, moved: false }
+      }
+      const activity = await this.ctx.waterfall(
+        'workspace/session-activity', { sessionId }, () => Promise.resolve([]),
+      )
+      if (activity.length > 0) throw new WorkspaceActiveSessionError(sessionId, activity, 'move')
+      const sourceEntity = source === undefined ? undefined : this.entities.get(source.workspaceId)
+      // A record that accounted the session always has its entity; the defensive
+      // guard keeps a corrupted cache from detaching through a missing object.
+      if (source !== undefined && sourceEntity === undefined) {
+        throw new Error(`cannot move session '${sessionId}': workspace '${source.workspaceId}' disappeared`)
+      }
+      if (sourceEntity !== undefined) await sourceEntity.detachSession(sessionId)
+      try {
+        await target.adoptSession(sessionId)
+      } catch (error) {
+        if (sourceEntity !== undefined && source !== undefined) {
+          try {
+            await sourceEntity.restoreSessionAccount(source.sessionIds)
+          } catch (restoreError) {
+            throw new AggregateError(
+              [error, restoreError],
+              `moving session '${sessionId}' failed and it could not be restored to workspace `
+              + `'${source.workspaceId}'; it is now Ungrouped`,
+            )
+          }
+        }
+        throw error
+      }
+      return {
+        targetWorkspaceId: target.id,
+        ...source === undefined ? {} : { sourceWorkspaceId: source.workspaceId },
+        moved: true,
+      }
+    })
+  }
+
+  /** The record accounting a session, with its complete account snapshot for rollback. */
+  private accountOf(sessionId: SessionId): { workspaceId: WorkspaceId; sessionIds: readonly SessionId[] } | undefined {
+    for (const [workspaceId, record] of this.requireTable().entries()) {
+      if (record.sessionIds.includes(sessionId)) {
+        return { workspaceId, sessionIds: [...record.sessionIds] }
+      }
+    }
+    return undefined
   }
 
   /**
@@ -1003,14 +1188,9 @@ export class WorkspaceRegistry extends Service {
     for (const entity of this.entities.values()) {
       const record = this.requireTable().get(entity.id) as WorkspaceRecord
       for (const sessionId of record.sessionIds) {
-        if (this.host.candidateMatches(sessionId, record.path)) continue
-        const path = this.sessionPaths.get(sessionId)
-        const reason = this.invalidSessionPaths.get(sessionId)
-          ?? (this.headers.has(sessionId)
-            ? `canonical cwd '${path}' differs from workspace path '${record.path}'`
-            : 'session header is missing')
+        if (this.host.candidateKnown(sessionId)) continue
         this.ctx.logger.warn(
-          `workspace '${entity.id}' filtered session '${sessionId}' from membership: ${reason}`,
+          `workspace '${entity.id}' filtered session '${sessionId}' from membership: session header is missing`,
         )
       }
     }

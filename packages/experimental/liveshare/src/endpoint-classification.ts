@@ -124,6 +124,9 @@ export const VIEWER_ENDPOINT_CLASSES = {
   'desktopFiles/open': 'owner-only', // owner opens or reveals a Host path on the desktop
   'session/search': 'owner-only', // owner searches across Sessions
   'session/selectModel': 'owner-only', // owner selects a Session model
+  'session/delete': 'owner-only', // owner permanently deletes a Session
+  'session/restore': 'owner-only', // owner withdraws a deletion before its undo window closes
+  'session/moveToWorkspace': 'owner-only', // owner moves a Session between projects
   'session/updateQueue': 'owner-only', // owner edits queued input
   'desktopFiles/applications': 'owner-only', // owner lists a Host file's desktop applications
   'sessionStatus/follow': 'owner-only', // owner reading reminders

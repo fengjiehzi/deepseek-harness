@@ -235,6 +235,20 @@ export class SessionProjectionCache extends Service {
     )
   }
 
+  /**
+   * Permanently remove one session's checkpoint record. The cache is derived
+   * data, so a missing record resolves without writing; pending write-behind
+   * state for that session is dropped so it cannot recreate the row.
+   * @param sessionId - the deleted session's identity.
+   * @returns resolution after the record is removed durably.
+   */
+  async delete(sessionId: SessionId): Promise<void> {
+    for (const session of this.dirty.keys()) {
+      if (session.id === sessionId) this.dirty.delete(session)
+    }
+    await this.requireTable().delete(sessionId)
+  }
+
   // --- write-behind (throttle + mandatory points) ---
 
   private installWritePath(): void {

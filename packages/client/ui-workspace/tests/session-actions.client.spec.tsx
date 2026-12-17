@@ -10,13 +10,14 @@ import { contextMenuHook, responsiveHooks, themeHooks } from '@deepseek-ai/dsh-c
  */
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { SessionMoveError } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionListState, SessionSummary } from '@deepseek-ai/dsh-api-session-controller/client'
-import type { WorkspaceId, WorkspaceSnapshot } from '@deepseek-ai/dsh-api-workspace-controller/client'
+import type { WorkspaceId, WorkspaceSnapshot, WorkspaceView } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import type { SessionStatusSnapshot } from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import type { GlobalStandardProps, PropsLocale, PropsRenderSlots, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots/client'
-import { allowAllAccess, bindSnapshotSelector, makeTranslate, SlotTestRuntime } from '@deepseek-ai/dsh-client-test-runtime'
+import { allowAllAccess, bindSnapshotSelector, makeTranslate, RemoteError, SlotTestRuntime } from '@deepseek-ai/dsh-client-test-runtime'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 import { registerToasts } from '../src/client/toast/register.ts'
 import { ArchiveToastEntry } from '../src/client/toast/Toast.tsx'
@@ -24,12 +25,13 @@ import type { ArchiveToastEntryProps } from '../src/client/contract/toast.ts'
 import { en as commonEn } from '@deepseek-ai/dsh-client-locale/src/locales/en.ts'
 import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
 import type {
-  RowToast, RowToastState, SessionArchiveConfirmInjected, SessionArchiveConfirmRequest,
-  SessionRenameDialogInjected, SessionRenameTarget,
+  MoveSessionInjected, RowToast, RowToastState, SessionArchiveConfirmInjected, SessionArchiveConfirmRequest,
+  SessionMoveDialogRequest, SessionRenameDialogInjected, SessionRenameTarget,
 } from '../src/client/contract/slots.ts'
 import {
   ArchiveSessionRowButton, SessionArchiveConfirmDialog,
 } from '../src/client/session-actions/ArchiveSession.tsx'
+import { SessionMoveDialog } from '../src/client/session-actions/MoveSession.tsx'
 import { PinSessionRowButton } from '../src/client/session-actions/PinSession.tsx'
 import { SessionRenameDialog } from '../src/client/session-actions/RenameSession.tsx'
 import { RowActionToast } from '../src/client/session-actions/RowActionToast.tsx'
@@ -456,6 +458,7 @@ describe('RowActionToast', () => {
     else state.archivedFilter = viewState.archivedFilter
     const view = createSnapshotStore(state)
     const dismissToast = vi.fn(() => { toast.set(null) })
+    const undoDelete = vi.fn()
     const undoArchive = vi.fn()
     const showArchived = vi.fn()
     const openForkSource = vi.fn()
@@ -475,7 +478,7 @@ describe('RowActionToast', () => {
         subscribe: listener => view.subscribe(listener),
       }),
     }, {
-      undoArchive, showArchived, openForkSource,
+      undoDelete, undoArchive, showArchived, openForkSource,
     })
     runtime.slots.register({
       name: 'shell.overlay', id: 'workspace.row-toast',
@@ -487,7 +490,7 @@ describe('RowActionToast', () => {
     const notify = (notice: RowToast): void => {
       act(() => { toast.set({ ...notice, seq: ++seq }) })
     }
-    return { dismissToast, undoArchive, showArchived, openForkSource, notify, locale, view }
+    return { dismissToast, undoDelete, undoArchive, showArchived, openForkSource, notify, locale, view }
   }
 
   it('updates locale and archive actions without restarting the same notice', async () => {
@@ -540,6 +543,19 @@ describe('RowActionToast', () => {
     const { notify } = await toastSurface(undefined, translate)
     notify({ kind: 'readingFailed' })
     expect(screen.getByRole('alert').textContent).toBe(translate('toast.readingFailed'))
+  })
+
+  it.each([t, tEn])('offers undo on the deletion notice and reports a closed window', async (translate) => {
+    const { notify, undoDelete, dismissToast } = await toastSurface(undefined, translate)
+    notify({ kind: 'sessionDeleted', sessionId: sid('one') })
+    expect(screen.getByRole('alert').textContent).toContain(translate('toast.sessionDeleted'))
+
+    fireEvent.click(screen.getByRole('button', { name: translate('toast.archivedUndo') }))
+    expect(dismissToast).toHaveBeenCalledOnce()
+    expect(undoDelete).toHaveBeenCalledExactlyOnceWith(sid('one'))
+
+    notify({ kind: 'deleteUndoFailed' })
+    expect(screen.getByRole('alert').textContent).toBe(translate('toast.deleteUndoFailed'))
   })
 
   it.each([t, tEn])('reports clipboard success and failure through the global toast', async (translate) => {
@@ -743,5 +759,119 @@ describe('RowActionToast', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+})
+
+describe('SessionMoveDialog', () => {
+  const stamp = '2026-01-01T00:00:00.000Z'
+  const beta: WorkspaceView = {
+    workspaceId: 'beta' as WorkspaceId, path: '/projects/beta', title: 'beta', sessionIds: [],
+    createdAt: stamp, updatedAt: stamp,
+  }
+  // Same title, deeper path: the dialog must tell the two apart by suffix.
+  const twin: WorkspaceView = { ...beta, workspaceId: 'twin' as WorkspaceId, path: '/projects/team/beta' }
+  const twoProjects = { ...workspaces, items: [workspaces.items[0]!, beta, twin] }
+  const oneProject = { ...workspaces, items: [workspaces.items[0]!] }
+
+  /** The dialog over a test-owned request source and one standard-seat variant. */
+  function moveDialog(moveSession: MoveSessionInjected['moveSession'], snapshot = twoProjects) {
+    const request = createSnapshotStore<SessionMoveDialogRequest | null>(null)
+    const settleSessionMove = vi.fn(() => { request.set(null) })
+    render(
+      <SessionMoveDialog
+        {...overlay}
+        useWorkspaces={hook(snapshot)}
+        useSessionMoveRequest={bindSnapshotSelector(request)}
+        settleSessionMove={settleSessionMove}
+        moveSession={moveSession}
+      />,
+    )
+    const ask = (overrides: Partial<SessionMoveDialogRequest> = {}): void => {
+      act(() => {
+        request.set({
+          sessionIds: [sid('one')],
+          displayTitle: 'Session title',
+          currentWorkspaceId: 'alpha' as WorkspaceId,
+          ...overrides,
+        })
+      })
+    }
+    return { settleSessionMove, ask }
+  }
+
+  it('renders nothing until a move is requested, then lists every other project', () => {
+    const { ask } = moveDialog(vi.fn(async () => {}))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    ask()
+    const dialog = screen.getByRole('dialog', { name: '移动到项目' })
+    expect(dialog.textContent).toContain('“Session title”')
+    const labels = [...screen.getByRole('list', { name: '目标项目' }).querySelectorAll('label')]
+      .map(label => label.textContent)
+    expect(labels).toEqual(['betaprojects/beta', 'betateam/beta'])
+  })
+
+  it('moves to the first project by default and settles on success', async () => {
+    const pending = Promise.withResolvers<undefined>()
+    const moveSession = vi.fn(() => pending.promise)
+    const { settleSessionMove, ask } = moveDialog(moveSession)
+    ask()
+    fireEvent.click(screen.getByRole('button', { name: '移动' }))
+    expect(moveSession).toHaveBeenCalledWith([sid('one')], 'beta' as WorkspaceId)
+    expect(screen.getByRole('status').textContent).toBe('正在移动…')
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
+    expect(settleSessionMove).not.toHaveBeenCalled()
+    await act(async () => { pending.resolve(undefined) })
+    expect(settleSessionMove).toHaveBeenCalledOnce()
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('moves to the selected project instead of the default', async () => {
+    const moveSession = vi.fn(async () => {})
+    const { ask } = moveDialog(moveSession)
+    ask()
+    fireEvent.click(screen.getByRole('radio', { name: /team\/beta/ }))
+    fireEvent.click(screen.getByRole('button', { name: '移动' }))
+    await waitFor(() => { expect(moveSession).toHaveBeenCalledWith([sid('one')], 'twin' as WorkspaceId) })
+  })
+
+  it('moves a checked selection as one batch and names its size', async () => {
+    const moveSession = vi.fn(async () => {})
+    const { ask } = moveDialog(moveSession)
+    ask({ sessionIds: [sid('one'), sid('two')] })
+    expect(screen.getByText('将这 2 个会话移动到另一个项目？')).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: '移动' }))
+    await waitFor(() => {
+      expect(moveSession).toHaveBeenCalledWith([sid('one'), sid('two')], 'beta' as WorkspaceId)
+    })
+  })
+
+  it('keeps the dialog open on a structured refusal and names the running work', async () => {
+    const refusal = new SessionMoveError(
+      new RemoteError('workspace/session-active', 'the session is active', {
+        sessionId: sid('one'),
+        activity: [{ kind: 'turn' }, { kind: 'job', items: [{ id: 'job-1', label: 'pnpm test' }] }],
+      }),
+      sid('one'),
+    )
+    const moveSession = vi.fn<MoveSessionInjected['moveSession']>(async () => { throw refusal })
+    const { settleSessionMove, ask } = moveDialog(moveSession)
+    ask()
+    fireEvent.click(screen.getByRole('button', { name: '移动' }))
+    await waitFor(() => { expect(screen.getByRole('alert').textContent).toContain('workspace/session-active') })
+    expect(settleSessionMove).not.toHaveBeenCalled()
+    const lines = [...screen.getByRole('list', { name: '将被停止的工作' }).querySelectorAll('li')]
+      .map(li => li.textContent)
+    expect(lines).toEqual(['进行中的回合', '1 个后台任务：pnpm test'])
+    moveSession.mockRejectedValueOnce(new Error('connection closed'))
+    fireEvent.click(screen.getByRole('button', { name: '移动' }))
+    await waitFor(() => { expect(screen.getByRole('alert').textContent).toContain('connection closed') })
+    expect(screen.getByRole('dialog', { name: '移动到项目' })).toBeTruthy()
+  })
+
+  it('explains that there is nowhere to move when no other project exists', () => {
+    const { ask } = moveDialog(vi.fn(async () => {}), oneProject)
+    ask()
+    expect(screen.getByRole('status').textContent).toBe('没有其他项目可移动。')
+    expect(screen.getByRole('button', { name: '移动' })).toHaveProperty('disabled', true)
   })
 })

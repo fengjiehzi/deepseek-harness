@@ -25,10 +25,11 @@ Consumers see only the `Workspace` interface; the implementation stays package-p
 ```ts type-equiv
 /**
  * One workspace: a stable id over an existing directory, a display title, and
- * an ordered candidate account of sessions. Membership validates header cwd
- * against the workspace path, but preserves an existing account when its
- * fully qualified cwd is missing. Consumers only see this interface; the
- * implementation stays private.
+ * an ordered account of sessions. Membership is the record's account; attaching
+ * a new session validates its header cwd against the workspace path, while an
+ * explicit registry move adopts a session whose recorded cwd belongs to its
+ * original project. A missing header removes a session from every projection.
+ * Consumers only see this interface; the implementation stays private.
  */
 interface Workspace {
   /** Stable record id (generated uuid). */
@@ -51,15 +52,12 @@ interface Workspace {
   readonly updatedAt: string
 
   /**
-   * Header-validated sessions in manually owned order: a new session is
-   * prepended at attach, explicit reordering goes through
-   * `insertSessionBefore`, and activity never reorders. The durable candidate
-   * account is filtered synchronously: missing headers, invalid cwd values,
-   * and canonical cwd mismatches are never returned. A fully qualified cwd
-   * whose realpath or directory stat fails with ENOENT preserves an existing
-   * candidate, including a dangling symlink; other filesystem failures do not.
-   * A subsequent mutation prunes filtered candidates, not missing-directory
-   * candidates. This does not admit new sessions or recreate directories.
+   * Sessions in manually owned order: a new session is prepended at attach,
+   * explicit reordering goes through `insertSessionBefore`, and activity never
+   * reorders. The durable account is membership truth and is filtered
+   * synchronously to sessions the registry knows a header for; a session an
+   * explicit move recorded here keeps its place even though its recorded cwd
+   * still names the project it was created in.
    */
   readonly sessionIds: readonly SessionId[]
 
@@ -77,13 +75,13 @@ interface Workspace {
   setTitle(title: string): Promise<void>
 
   /**
-   * Prepend a session to this workspace's candidate account. An already
-   * accounted id resolves without writing, aside from the durable
-   * filtered-candidate prune every accepted mutation performs. A new id's
-   * live or persisted
-   * header cwd must resolve to an existing directory equal to {@link path};
-   * unknown ids, missing or invalid cwd values, and mismatches reject without
-   * writing.
+   * Prepend a session to this workspace's account. An already accounted id
+   * resolves without writing, aside from the durable filtered-candidate prune
+   * every accepted mutation performs. A new id's live or persisted header cwd
+   * must resolve to an existing directory equal to {@link path}; unknown ids,
+   * missing or invalid cwd values, and mismatches reject without writing. An
+   * explicit registry move does not use this path; it adopts the session
+   * directly, because a moved session keeps its original recorded cwd.
    * @param sessionId - The session to record.
    * @returns resolution after durability.
    */
@@ -123,13 +121,15 @@ interface Workspace {
 }
 ```
 
-Ownership truth is the record's ordered `sessionIds`, never derived from session cwd. Membership validates the recorded header cwd against the workspace path; an existing candidate remains owned when its fully qualified cwd fails resolution or directory stat with `ENOENT`. This preserves missing-directory and dangling-symlink accounts without admitting new sessions. Failed writes reject (`insertSessionBefore` account errors as `WorkspaceMoveInvalidError`, storage failures as plain errors); every accepted mutation stamps `updatedAt` and durably prunes candidates that no longer pass the membership check.
+Ownership truth is the record's ordered `sessionIds`, never derived from session cwd: the header index only answers whether a session is known, and the account decides membership. A session explicitly moved into a project keeps its entry there even though its recorded cwd still names the project it was created in; only an account whose header is unknown is filtered on read and pruned by the next mutation. `attachSession` is the validated path for new sessions — the recorded header cwd must resolve to the workspace path — while an explicit registry move is the one way to adopt a session whose recorded directory belongs elsewhere. Failed writes reject (`insertSessionBefore` account errors as `WorkspaceMoveInvalidError`, storage failures as plain errors); every accepted mutation stamps `updatedAt` and durably prunes accounts that no longer pass the membership check.
 
 ## The registry: `ctx.workspaceRegistry`
 
 `WorkspaceRegistry` ([signatures](#ctxworkspaceregistry--workspaceregistry)) owns registration and resolution. `create(path, title?)` requires a fully qualified path, canonicalizes it, rejects a nonexistent path (the original `ENOENT`) or a non-directory, returns the existing entity unchanged when the canonical path is already owned, and otherwise creates a record with `title ?? defaultWorkspaceTitle(path)` prepended to the durable registry order (different canonical paths may share a display title, and a path with no final segment uses its root spelling). `get(id)` and the ordered `list()` are synchronous cache reads; `resolveByPath(path)` applies the same fully qualified realpath canon without creating. `delete(id)` removes only the registration, order entry, and session account — the directory, user files, live sessions, and persisted logs are never touched, so those sessions become Ungrouped ([reference](../../packages/workspace/workspace/README.md)); unknown ids return `false`. Create and delete persist a pending-mutation marker before their two writes (record + order) can diverge; startup resolves exactly the marked mutation — by deleting the marked table row, which completes an interrupted delete and rolls back an interrupted create (the registration is re-creatable, so rollback is the safe direction) — and an unmarked order/table mismatch fails loud as corruption.
 
 Sessions get their cwd at create time from whoever creates them, not from this registry — the API gateway resolves a new session's cwd from the chosen workspace's `path` (falling back to an explicit or default cwd), creates the session so the cwd lands in its immutable [`SessionHeader`](persistence.md#sessionheader--metadata-beside-the-log), then calls `attachSession`, which re-validates that stored header cwd against the workspace path. On the first successful start, the registry bootstraps history from persisted headers alone (`id`, `cwd`, `createdAt` — never event bodies), grouping sessions with a valid canonical cwd into per-directory workspaces, newest first; the initialized marker is written last so an interrupted bootstrap resumes safely. The bootstrap is one-time: cwd-less legacy sessions stay Ungrouped, and sessions created afterwards join a workspace only through `attachSession`.
+
+`moveSession(sessionId, targetWorkspaceId)` moves an existing account without touching the log: it refuses before any write when the session is unknown, when the target directory is unavailable, or when a `workspace/session-activity` provider reports running work, detaches from the current account, then adopts into the target at the head; a target write failure restores the source account exactly, and a crash between the two writes leaves a valid Ungrouped session rather than a duplicate. `projectOf(sessionId)` reads the durable table to answer which project currently owns a session, so consumers that need the project directory resolve `projectOf(sessionId) ?? header.cwd` ([working directory](working-directory.md)).
 
 ## Default Workspace initialization
 
@@ -738,6 +738,48 @@ pinSession(sessionId: SessionId): Promise<void>
 unpinSession(sessionId: SessionId): Promise<void>
 
 /**
+ * The project directory one session currently belongs to: the stored path of
+ * the Workspace whose account holds it, or `undefined` for an ungrouped
+ * session. Reads the durable table on every call, so an explicit move is
+ * visible immediately and after a restart without a separate cache.
+ * @param sessionId - Session to locate.
+ * @returns the assigned project's canonical directory, when one owns it.
+ */
+projectOf(sessionId: SessionId): string | undefined
+
+/**
+ * Drop every registry reference to a Session whose stored log is being
+ * permanently deleted: the registry-global archive and pin sets, every
+ * Workspace account entry, and the cached header index. The call is
+ * idempotent and performs no session-existence check, so it can complete a
+ * deletion that already removed the log. It never touches the log itself.
+ * Resolution is followed by one `workspace/session-deleted` announcement, so
+ * consumers holding the identity can drop what they own.
+ * @param sessionId - The Session being deleted.
+ * @returns resolution after the durable registry state drops the id.
+ */
+async forgetSession(sessionId: SessionId): Promise<void>
+
+/**
+ * Move one existing session into another Workspace without touching the
+ * session itself. Ownership truth is each record's account: the source
+ * account loses the id before the target account gains it, so a crash
+ * between the two writes leaves a valid Ungrouped session instead of a
+ * duplicate account. The recorded header cwd keeps naming the original
+ * project — that is why the target write is `adoptSession`, not the
+ * validated `attachSession`. A session with running work is refused before
+ * anything is written; moving a session into the Workspace it already
+ * belongs to resolves with `moved: false` and writes nothing.
+ * @param sessionId - The session to move.
+ * @param targetWorkspaceId - The Workspace that should own it.
+ * @returns which accounts changed.
+ * @throws WorkspaceUnknownSessionError when neither live state nor persistence holds the session.
+ * @throws WorkspaceMissingTargetDirectoryError when the target directory is unavailable.
+ * @throws WorkspaceActiveSessionError when a provider reports running work.
+ */
+moveSession(sessionId: SessionId, targetWorkspaceId: WorkspaceId): Promise<MoveSessionResult>
+
+/**
  * Resolve by canonical directory path without creating or mutating a
  * workspace. A missing path rejects during `realpath`; an existing unowned
  * directory returns `undefined`.
@@ -794,6 +836,28 @@ Admit optional follow-up work after durable archival and any stop requests. Disp
  */
 'workspace/session-archived'(request: SessionActivityRequest): Promise<void> | void
 ```
+
+Source: [`packages/workspace/workspace/src/index.ts`](../../packages/workspace/workspace/src/index.ts)
+
+<a id="workspacesession-deleted--parallel"></a>
+
+#### `workspace/session-deleted` — parallel
+
+Announce that a Session's stored log is being removed, after every registry reference to it dropped. Listeners delete whatever else is keyed by the identity; the registry logs a listener failure and the deletion continues, because it has already been accepted.
+
+```ts cordis-catalog
+/**
+ * Announce that a Session's stored log is being removed, after every
+ * registry reference to it dropped. Listeners delete whatever else is
+ * keyed by the identity; the registry logs a listener failure and the
+ * deletion continues, because it has already been accepted.
+ * @param sessionId - Session whose stored log is being removed.
+ * @mode parallel
+ */
+'workspace/session-deleted'(sessionId: SessionId): Promise<void> | void
+```
+
+Types: [SessionId](core.md)
 
 Source: [`packages/workspace/workspace/src/index.ts`](../../packages/workspace/workspace/src/index.ts)
 

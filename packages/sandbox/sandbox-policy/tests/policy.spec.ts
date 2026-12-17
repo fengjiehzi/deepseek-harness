@@ -158,6 +158,27 @@ describe('SandboxPolicyService', () => {
     })
   })
 
+  it('bounds writes by the owning Workspace while the header keeps the original project', async () => {
+    const ctx = await mounted({ mode: 'workspace-write', workspaceRoot: '/fallback' })
+    const moved = await session(fixtureCtx, 'sess-moved', '/projects/original')
+    const ungrouped = await session(fixtureCtx, 'sess-ungrouped', '/projects/original')
+    ctx.provide('workspaceRegistry', {
+      projectOf: (sessionId: string) => sessionId === 'sess-moved' ? '/projects/target' : undefined,
+    } as never)
+    expect(ctx.sandboxPolicy.resolve({ session: moved })).toEqual({
+      mode: 'workspace-write',
+      workspaceRoot: '/projects/target',
+      sessionId: 'sess-moved',
+    })
+    expect(ctx.sandboxPolicy.resolve({ session: ungrouped }).workspaceRoot).toBe('/projects/original')
+    // A Session whose effective directory later changes (a model `cd`) keeps the
+    // project boundary: the boundary is the owning project, never the cd target.
+    let current = '/projects/target/nested'
+    ctx.provide('workingDirectory', { get: () => current } as never)
+    current = '/elsewhere'
+    expect(ctx.sandboxPolicy.resolve({ session: moved }).workspaceRoot).toBe('/projects/target')
+  })
+
   it.skipIf(process.platform === 'win32')('preserves symlink-sensitive session cwd for its enforcing provider', async () => {
     const root = mkdtempSync(join(tmpdir(), 'dsh-policy-cwd-'))
     try {
